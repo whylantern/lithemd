@@ -173,7 +173,7 @@ bool ReadRect(const JNode* n, DRect& r) {
 } // namespace
 
 bool DocView::CanAnnotate() const {
-    return doc_ && errorMessage_.empty();
+    return doc_ && !previewMode_ && !editor_ && errorMessage_.empty();
 }
 
 std::wstring DocView::NotesPath() const {

@@ -12,6 +12,8 @@ class Canvas;
 class PdfDocument;
 struct JsonRow;
 
+namespace lithemd::ui { class EditorPane; }
+
 struct DRect {
     float x = 0, y = 0, w = 0, h = 0;
     bool Contains(float px, float py) const { return px >= x && py >= y && px < x + w && py < y + h; }
@@ -45,6 +47,11 @@ struct DocViewEvents {
     std::function<void(int)> requestZoom;   // +1 / -1 steps, 0 reset
     std::function<void(int)> openColorPicker; // -1 current color, otherwise preset index
     std::function<void()> requestFullscreenInk;
+    std::function<void()> editToggleRequested;
+    std::function<void()> editSaveRequested;
+    std::function<void(uint64_t)> documentSaved;
+    std::function<void()> editStateChanged;
+    std::function<void(int, int)> editCaretChanged;
 };
 
 struct InkPoint {
@@ -107,6 +114,19 @@ public:
     bool IsSource() const { return sourceMode_; }
     bool CanSource() const;
     bool CanOutline() const;
+    void SetPreviewMode(bool on);
+    bool PreviewMode() const { return previewMode_; }
+    bool CanEdit() const;
+    bool BeginEdit(std::wstring* error = nullptr);
+    bool SaveEdit(std::wstring* error = nullptr);
+    void CancelEdit();
+    bool IsEditing() const { return editor_ != nullptr; }
+    bool EditDirty() const;
+    bool EditPreviewVisible() const;
+    void FocusEdit();
+    void SetEditPreviewVisible(bool visible);
+    void ToggleEditPreview();
+    void SetEditSplitRatio(float ratio);
     Document* Doc() const { return doc_.get(); }
     bool HasDocument() const { return doc_ != nullptr; }
     bool CanAnnotate() const;
@@ -138,7 +158,7 @@ public:
                        int* outW = nullptr, int* outH = nullptr);
     float ContentHeightDip();
     const std::wstring& NotesError() const { return notesError_; }
-    bool CanSaveNotes() const { return doc_ && !doc_->path.empty(); }
+    bool CanSaveNotes() const { return doc_ && !previewMode_ && !doc_->path.empty(); }
     bool SaveNotes(std::wstring* error = nullptr);
     bool LoadNotes(std::wstring* error = nullptr);
     void CopyInkSelection();
@@ -173,6 +193,10 @@ private:
     int backgroundFit_ = 0;
     int backgroundAnchor_ = 4;
     bool sourceMode_ = false;
+    bool previewMode_ = false;
+    bool editSourceBefore_ = false;
+    std::unique_ptr<lithemd::ui::EditorPane> editor_;
+    float editScrollFraction_ = 0;
     double zoom_ = 1.0;
     double fontScale_ = 1.0;
     int contentWidth_ = 1040;

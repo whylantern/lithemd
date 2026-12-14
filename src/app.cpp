@@ -13,6 +13,15 @@
 #include "file_watch.h"
 #include "file_policy.h"
 #include "reading_positions.h"
+#include "ui/drawer.h"
+#include "ui/editor_pane.h"
+#include "ui/flyout.h"
+#include "ui/tutorial_overlay.h"
+#include "ui/tutorial_catalog.h"
+#include "ui/ui_anim.h"
+#include "ui/ui_components.h"
+#include "ui/ui_ids.h"
+#include "ui/ui_tokens.h"
 #include <commdlg.h>
 #include <commctrl.h>
 #include <shellapi.h>
@@ -60,6 +69,10 @@ enum : int {
     CMD_SCROLL_HOME,
     CMD_SCROLL_END,
     CMD_SAVE_NOTES,
+    CMD_EDIT,
+    CMD_EDIT_PREVIEW,
+    CMD_TUTORIAL,
+    CMD_TUTORIAL_LIST,
     CMD_CLEAR_ANNOTATIONS,
     CMD_PASTE_INK,
     CMD_DELETE_INK,
@@ -70,6 +83,9 @@ enum : int {
     CMD_OPEN_FOLDER,
     CMD_PATH,
     CMD_WORKSPACE,
+    CMD_WORKSPACE_RAIL,
+    CMD_WORKSPACE_EXPAND,
+    CMD_WORKSPACE_HIDE,
     CMD_SPLIT,
     CMD_PRESENT,
     CMD_ENC_AUTO = 1200,
@@ -145,7 +161,8 @@ const std::vector<ShortcutCommandDef>& ShortcutCommands() {
         { L"zoomin", L"放大", CMD_ZOOM_IN, false, { { ShortcutCtrl, VK_OEM_PLUS } } },
         { L"zoomout", L"缩小", CMD_ZOOM_OUT, false, { { ShortcutCtrl, VK_OEM_MINUS } } },
         { L"zoomreset", L"重置缩放", CMD_ZOOM_RESET, false, { { ShortcutCtrl, '0' } } },
-        { L"save", L"保存笔记", CMD_SAVE_NOTES, false, { { ShortcutCtrl, 'S' } } },
+        { L"save", L"保存", CMD_SAVE_NOTES, false, { { ShortcutCtrl, 'S' } } },
+        { L"edit", L"编辑", CMD_EDIT, false, { { ShortcutCtrl, 'E' } } },
         { L"inkpaste", L"粘贴笔迹", CMD_PASTE_INK, false, { { ShortcutCtrl, 'V' } } },
         { L"inkgroup", L"组合笔迹", CMD_GROUP_INK, false, { { ShortcutCtrl, 'G' } } },
         { L"inkungroup", L"取消组合", CMD_UNGROUP_INK, false, { { ShortcutCtrl | ShortcutShift, 'G' } } },
@@ -914,7 +931,7 @@ public:
         UINT dpi = GetDpiForWindow(owner);
         if (!dpi) dpi = 96;
         float sc = dpi / 96.0f;
-        RECT rc{ 0, 0, (LONG)std::lround(620 * sc), (LONG)std::lround(870 * sc) };
+        RECT rc{ 0, 0, (LONG)std::lround(820 * sc), (LONG)std::lround(870 * sc) };
         AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
         int ww = rc.right - rc.left;
         int wh = rc.bottom - rc.top;
@@ -1045,6 +1062,29 @@ private:
     std::set<std::wstring> selectedExts_;
     int hover_ = 0;
     float scrollY_ = 0.0f;
+    bool navCollapsed_ = false;
+    bool navHoverOpen_ = false;
+    std::wstring settingsSearch_;
+    bool searchFocused_ = false;
+    DRect searchRect_;
+    int navHover_ = 0;
+    struct NavRow {
+        int id = 0;       // anchor y for items, -1-group for headers, -100 collapse
+        int group = -1;
+        bool header = false;
+        float y = 0;
+        float h = 0;
+        std::wstring label;
+        std::wstring glyph;
+    };
+    std::vector<NavRow> navRows_;
+    bool navExpanded_[4] = { true, true, true, true };
+    float NavWidth() const { return navCollapsed_ ? 56.0f : 200.0f; }
+    void BuildNavRows(float height);
+    void PaintNav(Canvas& c, float width, float height);
+    void DrawSettingsCards(Canvas& c, float width);
+    void DrawSearch(Canvas& c, float width);
+    bool HandleNavClick(float x, float y);
     float contentHeight_ = 2010.0f;
     std::wstring notice_;
     std::wstring pendingBackgroundDeletePath_;
@@ -1058,12 +1098,243 @@ private:
     DRect contributorLinkRect2_;
 };
 
+void SettingsWindow::DrawSettingsCards(Canvas& c, float w) {
+    if (w < 220.0f) return;
+    static const float ranges[][2] = {
+        { 84, 188 }, { 184, 592 }, { 588, 696 }, { 692, 868 },
+        { 864, 1048 }, { 1042, 1570 }, { 1566, 1668 }, { 1662, 1920 },
+        { 1916, 2336 }
+    };
+    auto& p = c.palette();
+    for (auto& r : ranges) {
+        float height = r[1] - r[0];
+        if (height <= 0) continue;
+        c.FillRound(12, r[0], w - 24, height, 8, p.surface);
+        c.StrokeRound(12, r[0], w - 24, height, 8, p.border);
+    }
+}
+
+void SettingsWindow::DrawSearch(Canvas& c, float w) {
+    float bw = std::min(240.0f, std::max(160.0f, w - 48.0f));
+    searchRect_ = { w - 24 - bw, 12, bw, 32 };
+    auto& p = c.palette();
+    c.FillRound(searchRect_.x, searchRect_.y, searchRect_.w, searchRect_.h,
+                lithemd::ui::tokens::RadiusButton, p.bg);
+    c.StrokeRound(searchRect_.x, searchRect_.y, searchRect_.w, searchRect_.h,
+                  lithemd::ui::tokens::RadiusButton,
+                  searchFocused_ ? p.accent : p.border);
+    c.DrawIcon(L"\uE721", searchRect_.x + 8, searchRect_.y, 20, searchRect_.h, 11, p.muted);
+    std::wstring text = settingsSearch_.empty() ? L"搜索设置" : settingsSearch_;
+    if (searchFocused_) text += L"|";
+    c.DrawText(text, searchRect_.x + 32, searchRect_.y, searchRect_.w - 40, searchRect_.h,
+               11.5f, settingsSearch_.empty() ? p.muted : p.fg, false, false,
+               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+}
+
+void SettingsWindow::BuildNavRows(float height) {
+    struct Item {
+        int anchor;
+        const wchar_t* label;
+        const wchar_t* glyph;
+    };
+    struct Group {
+        const wchar_t* label;
+        const wchar_t* glyph;
+        Item items[5];
+        int count;
+    };
+    static const Group groups[4] = {
+        { L"界面", L"\uE790", {
+            { 94, L"外观", L"\uE790" },
+            { 1576, L"阅读版式", L"\uE8A5" },
+            { 1672, L"背景图片", L"\uE91B" },
+        }, 3 },
+        { L"编辑", L"\uE70F", {
+            { 1052, L"文本与编码", L"\uE943" },
+            { 768, L"快捷键", L"\uE765" },
+            { 702, L"配置文件", L"\uE8B7" },
+        }, 3 },
+        { L"工具", L"\uE90F", {
+            { 194, L"文件关联", L"\uE8B7" },
+            { 598, L"画笔工具", L"\uE70F" },
+            { 874, L"新建画布", L"\uE7C3" },
+            { 1926, L"全屏笔迹", L"\uE740" },
+        }, 4 },
+        { L"关于", L"\uE946", {
+            { 2340, L"许可与贡献", L"\uE946" },
+            { -200, L"教程", L"\uE897" },
+        }, 2 },
+    };
+
+    navRows_.clear();
+    float y = 64.0f;
+    bool searching = !settingsSearch_.empty();
+    auto itemMatches = [&](const wchar_t* label) {
+        if (ContainsI(label, settingsSearch_)) return true;
+        static const struct { const wchar_t* label; const wchar_t* words; } aliases[] = {
+            { L"外观", L"主题 深色 浅色 字号 滚轮 缩放" },
+            { L"阅读版式", L"字体 字号 宽度 行距 缩放" },
+            { L"背景图片", L"背景 图片 透明度 填充 裁剪" },
+            { L"文本与编码", L"编码 文本 语言 乱码" },
+            { L"快捷键", L"快捷键 键盘 绑定" },
+            { L"配置文件", L"配置 路径 文件夹" },
+            { L"文件关联", L"关联 默认应用 扩展名" },
+            { L"画笔工具", L"画笔 荧光笔 工具" },
+            { L"新建画布", L"画布 尺寸 背景色" },
+            { L"全屏笔迹", L"全屏 批注 工具栏 橡皮" },
+            { L"许可与贡献", L"许可 许可证 贡献者 License" },
+            { L"教程", L"教程 上手 引导" },
+        };
+        for (auto& alias : aliases) {
+            if (_wcsicmp(label, alias.label) == 0)
+                return ContainsI(alias.words, settingsSearch_);
+        }
+        return false;
+    };
+    for (int g = 0; g < 4; ++g) {
+        bool groupMatches = searching && ContainsI(groups[g].label, settingsSearch_);
+        std::vector<int> matches;
+        for (int i = 0; i < groups[g].count; ++i) {
+            if (!searching || groupMatches || itemMatches(groups[g].items[i].label))
+                matches.push_back(i);
+        }
+        if (searching && matches.empty()) continue;
+
+        NavRow header;
+        header.id = -1 - g;
+        header.group = g;
+        header.header = true;
+        header.y = y;
+        header.h = 34.0f;
+        header.label = groups[g].label;
+        header.glyph = groups[g].glyph;
+        navRows_.push_back(header);
+        y += 34.0f;
+        bool expanded = !searching ? navExpanded_[g] : true;
+        if (expanded && (!navCollapsed_ || navHoverOpen_)) {
+            for (int i : matches) {
+                NavRow item;
+                item.id = groups[g].items[i].anchor;
+                item.group = g;
+                item.header = false;
+                item.y = y;
+                item.h = 30.0f;
+                item.label = groups[g].items[i].label;
+                item.glyph = groups[g].items[i].glyph;
+                navRows_.push_back(item);
+                y += 30.0f;
+            }
+        }
+        y += 6.0f;
+    }
+    {
+        NavRow collapse;
+        collapse.id = -100;
+        collapse.group = -1;
+        collapse.header = true;
+        collapse.y = std::max(y + 8.0f, height - 44.0f);
+        collapse.h = 32.0f;
+        collapse.label = navCollapsed_ ? L"" : L"收起侧栏";
+        collapse.glyph = navCollapsed_ ? L"\uE76C" : L"\uE76B";
+        navRows_.push_back(collapse);
+    }
+}
+
+void SettingsWindow::PaintNav(Canvas& c, float width, float height) {
+    auto& p = c.palette();
+    bool rail = width <= 56.5f;
+    c.FillRect(0, 0, width, height, p.surface);
+    c.FillRect(width - 1, 0, 1, height, p.border);
+    if (!rail) {
+        c.DrawText(L"LitheMD", 16, 16, width - 32, 22, 13, p.muted, true);
+        c.DrawText(L"设置", 16, 36, width - 32, 24, 15, p.fg, true);
+    } else {
+        c.DrawText(L"md", 0, 16, width, 28, 12, p.accent, true, false,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    BuildNavRows(height);
+    int activeAnchor = 0;
+    int firstItem = 0;
+    for (auto& row : navRows_) {
+        if (!row.header && row.id > 0) {
+            if (firstItem == 0) firstItem = row.id;
+            if (row.id <= (int)std::lround(scrollY_) + 40 && row.id > activeAnchor) {
+                activeAnchor = row.id;
+            }
+        }
+    }
+    if (activeAnchor == 0) activeAnchor = firstItem;
+
+    for (auto& row : navRows_) {
+        bool hover = navHover_ == row.id;
+        bool active = !row.header && row.id == activeAnchor;
+        float rx = 8.0f;
+        float rw = width - 16.0f;
+        if (active) c.FillRound(rx, row.y + 2, rw, row.h - 4, 6, p.accentSoft);
+        else if (hover) c.FillRound(rx, row.y + 2, rw, row.h - 4, 6, p.hover);
+        if (active) c.FillRound(4, row.y + 7, 3, row.h - 14, 1.5f, p.accent);
+
+        float iconX = rail ? (width - 18.0f) * 0.5f : 18.0f;
+        c.DrawIcon(row.glyph, iconX, row.y + (row.h - 16.0f) * 0.5f, 16, 16, 12,
+                   active ? p.accent : (row.header ? p.fg : p.muted));
+        if (!rail) {
+            c.DrawText(row.label, 42, row.y, width - 66, row.h,
+                       lithemd::ui::tokens::FontBodySm,
+                       active ? p.accent : (row.header ? p.fg : p.muted), row.header,
+                       false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            if (row.header && row.id != -100) {
+                c.DrawText(navExpanded_[row.group] ? L"▾" : L"▸", width - 28, row.y,
+                           16, row.h, 10, p.muted, false, false,
+                           DWRITE_TEXT_ALIGNMENT_CENTER,
+                           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            }
+        }
+    }
+    if (!settingsSearch_.empty() && !rail) {
+        bool hasResult = false;
+        for (auto& row : navRows_)
+            if (!row.header && (row.id > 0 || row.id == -200)) { hasResult = true; break; }
+        if (!hasResult) {
+            c.DrawText(L"无匹配设置", 16, 64, width - 32, 28, 11.5f, p.muted);
+        }
+    }
+}
+
+bool SettingsWindow::HandleNavClick(float x, float y) {
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    float scale = GetDpiForWindow(hwnd_) / 96.0f;
+    BuildNavRows(rc.bottom / scale);
+    for (auto& row : navRows_) {
+        if (y < row.y || y >= row.y + row.h) continue;
+        if (row.id == -100) {
+            navCollapsed_ = !navCollapsed_;
+        } else if (row.header) {
+            if (navCollapsed_) {
+                navCollapsed_ = false;
+                navExpanded_[row.group] = true;
+            } else {
+                navExpanded_[row.group] = !navExpanded_[row.group];
+            }
+        } else if (row.id == -200) {
+            if (command_) command_(CMD_TUTORIAL_LIST);
+        } else if (row.id > 0) {
+            scrollY_ = std::max(0.0f, (float)row.id - 24.0f);
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+    return false;
+}
+
 void SettingsWindow::Paint() {
     if (!canvas_) canvas_ = std::make_unique<Canvas>();
     const float aboutY = 2340.0f;
     float footerY = aboutY + 48.0f;
     if (aboutExpanded_) footerY += 400.0f + 12.0f + 146.0f + 12.0f;
-    contentHeight_ = footerY + 36.0f;
+    contentHeight_ = footerY + 36.0f + 900.0f;
     UINT dpi = GetDpiForWindow(hwnd_);
     if (!dpi) dpi = 96;
     float sc = dpi / 96.0f;
@@ -1089,13 +1360,17 @@ void SettingsWindow::Paint() {
     if (!c.Begin(hwnd_, Palette::Get(settings_->theme))) return;
     c.SetTranslateUi(true);
     auto& p = c.palette();
-    float w = c.widthDip();
+    float fullW = c.widthDip();
+    float navW = NavWidth();
+    float w = std::max(320.0f, fullW - navW);
     float h = c.heightDip();
-    c.SetTransform(0, -scrollY_);
+    c.SetTransform(navW, -scrollY_);
     rects_.clear();
     checks_.clear();
+    DrawSettingsCards(c, w);
     c.DrawText(L"设置", 24, 16, 300, 34, 23, p.fg, true);
     c.FillRect(24, 78, w - 48, 1, p.border);
+    DrawSearch(c, w);
 
     c.DrawText(L"外观", 24, 94, 120, 22, 13, p.fg, true);
     AddBtn(40, 24, 122, 84, 36, L"蓝白", settings_->theme == L"blue");
@@ -1429,6 +1704,7 @@ SOFTWARE.)LIC";
         }
     }
     c.ResetTransform();
+    PaintNav(c, navHoverOpen_ ? 200.0f : navW, h);
     c.End();
 }
 
@@ -1791,9 +2067,27 @@ void SettingsWindow::Click(int id) {
         break;
     }
     case 14: {
-        if (MessageBoxW(hwnd_, TranslateUi(L"将删除本地配置、最近记录、背景图片副本和笔迹注释。已打开的文件不会被删除。\n\n是否继续？").c_str(),
-                        TranslateUi(L"清空本地数据").c_str(), MB_YESNO | MB_ICONWARNING) != IDYES)
-            return;
+        RECT anchor{};
+        bool hasAnchor = false;
+        for (auto& r : rects_) {
+            if (r.id != 14) continue;
+            float scale = GetDpiForWindow(hwnd_) / 96.0f;
+            POINT origin{ 0, 0 };
+            ClientToScreen(hwnd_, &origin);
+            float nav = NavWidth();
+            anchor.left = origin.x + (LONG)std::lround((nav + r.x) * scale);
+            anchor.top = origin.y + (LONG)std::lround((r.y - scrollY_) * scale);
+            anchor.right = origin.x + (LONG)std::lround((nav + r.x + r.w) * scale);
+            anchor.bottom = origin.y + (LONG)std::lround((r.y - scrollY_ + r.h) * scale);
+            hasAnchor = true;
+            break;
+        }
+        int choice = lithemd::ui::ShowModal(
+            hwnd_, settings_->theme, L"清空本地数据",
+            L"将删除本地配置、最近记录、背景图片副本和笔迹注释。已打开的文件不会被删除。",
+            { { L"取消", false, false }, { L"清空", false, true } }, 0, 0,
+            hasAnchor ? &anchor : nullptr);
+        if (choice != 1) return;
         std::wstring cfgPath = settings_->configPath.empty()
             ? Settings::ResolveConfigPath() : settings_->configPath;
         std::wstring cfgDir = PathDir(cfgPath);
@@ -1923,7 +2217,30 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEMOVE: {
         float scale = GetDpiForWindow(hwnd_) / 96.0f;
-        float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale + scrollY_;
+        float rawX = GET_X_LPARAM(lp) / scale, rawY = GET_Y_LPARAM(lp) / scale;
+        RECT crc{};
+        GetClientRect(hwnd_, &crc);
+        float clientH = crc.bottom / scale;
+        bool changedHover = false;
+        if (navCollapsed_) {
+            if (rawX < 56.0f && !navHoverOpen_) { navHoverOpen_ = true; changedHover = true; }
+            else if (navHoverOpen_ && rawX >= 200.0f) { navHoverOpen_ = false; changedHover = true; }
+        }
+        if (changedHover) InvalidateRect(hwnd_, nullptr, FALSE);
+        float navHit = navHoverOpen_ ? 200.0f : NavWidth();
+        if (rawX < navHit) {
+            BuildNavRows(clientH);
+            int navHover = 0;
+            for (auto& row : navRows_) {
+                if (rawY >= row.y && rawY < row.y + row.h) { navHover = row.id; break; }
+            }
+            if (navHover != navHover_) { navHover_ = navHover; InvalidateRect(hwnd_, nullptr, FALSE); }
+            SetCursor(LoadCursorW(nullptr, navHover ? IDC_HAND : IDC_ARROW));
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+            TrackMouseEvent(&tme);
+            return 0;
+        }
+        float x = rawX - NavWidth(), y = rawY + scrollY_;
         int hover = 0;
         for (auto& r : rects_) if (r.enabled && r.Contains(x, y)) { hover = r.id; break; }
         bool overCheck = false;
@@ -1939,11 +2256,27 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSELEAVE:
         hover_ = 0;
+        navHover_ = 0;
+        navHoverOpen_ = false;
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
         float scale = GetDpiForWindow(hwnd_) / 96.0f;
-        float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale + scrollY_;
+        float rawX = GET_X_LPARAM(lp) / scale, rawY = GET_Y_LPARAM(lp) / scale;
+        if (navCollapsed_ && rawX < 56.0f) navHoverOpen_ = true;
+        float navHit = navHoverOpen_ ? 200.0f : NavWidth();
+        if (rawX < navHit) {
+            HandleNavClick(rawX, rawY);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        float x = rawX - NavWidth(), y = rawY + scrollY_;
+        if (searchRect_.Contains(x, y)) {
+            searchFocused_ = true;
+            SetFocus(hwnd_);
+            return 0;
+        }
+        if (searchFocused_) searchFocused_ = false;
         if (opacityEditing_ && !OpacityValueRect().Contains(x, y))
             CommitOpacityEdit(false);
         if (aboutExpanded_ && contributorLinkRect_.Contains(x, y)) {
@@ -2042,6 +2375,27 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CHAR:
+        if (searchFocused_) {
+            wchar_t ch = (wchar_t)wp;
+            if (ch == L'\r') {
+                searchFocused_ = false;
+                RECT rc{};
+                GetClientRect(hwnd_, &rc);
+                BuildNavRows(rc.bottom / (GetDpiForWindow(hwnd_) / 96.0f));
+                for (auto& row : navRows_) {
+                    if (!row.header && row.id > 0) {
+                        scrollY_ = std::max(0.0f, (float)row.id - 24.0f);
+                        break;
+                    }
+                }
+            } else if (ch == 8) {
+                if (!settingsSearch_.empty()) settingsSearch_.pop_back();
+            } else if (ch >= 32) {
+                settingsSearch_.push_back(ch);
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         if (opacityEditing_) {
             wchar_t ch = (wchar_t)wp;
             if (ch == L'\r') {
@@ -2068,6 +2422,12 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_KEYDOWN:
+        if (searchFocused_ && wp == VK_ESCAPE) {
+            searchFocused_ = false;
+            settingsSearch_.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         if (opacityEditing_) {
             if (wp == VK_ESCAPE) CommitOpacityEdit(true);
             return 0;
@@ -2160,6 +2520,8 @@ public:
 
         DocView::Register(inst);
         OutlineView::Register(inst);
+        lithemd::ui::EditorPane::Register(inst);
+        lithemd::ui::TutorialOverlay::Register(inst);
         WorkspaceView::Register(inst);
 
         home_ = std::make_unique<DocView>();
@@ -2207,6 +2569,8 @@ public:
         UpdateTitle();
         InvalidateChrome();
         if (openSettings_) PostMessageW(hwnd_, WM_COMMAND, CMD_APP_OPEN_SETTINGS, 0);
+        if (!openSettings_ && !settings_.IsTutorialDone(L"lithemd.getStarted"))
+            PostMessageW(hwnd_, WM_COMMAND, CMD_TUTORIAL, 0);
         return true;
     }
 
@@ -2285,6 +2649,7 @@ private:
         case WM_SIZE:
             LayoutChildren();
             InvalidateChrome();
+            SyncTutorialToOwner();
             // Paint chrome and the visible child synchronously. Otherwise the
             // newly exposed strips can stay black until the next idle paint
             // while the user is dragging the window edge.
@@ -2293,11 +2658,17 @@ private:
             if (resizeTimer_) KillTimer(hwnd_, resizeTimer_);
             resizeTimer_ = SetTimer(hwnd_, 1, 16, nullptr);
             return 0;
+        case WM_MOVE:
+            SyncTutorialToOwner();
+            return 0;
         case WM_ENTERSIZEMOVE:
+            if (tutorial_) tutorial_->SetVisible(false);
             return 0;
         case WM_EXITSIZEMOVE:
             LayoutChildren();
             InvalidateChrome();
+            SyncTutorialToOwner();
+            if (tutorial_) tutorial_->SetVisible(true);
             UpdateWindow(hwnd_);
             if (resizeTimer_) {
                 KillTimer(hwnd_, resizeTimer_);
@@ -2312,6 +2683,19 @@ private:
                 resizeTimer_ = 0;
                 RedrawWindow(hwnd_, nullptr, nullptr,
                              RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+                return 0;
+            }
+            if (wp == 2) {
+                AnimateTabIndicator();
+                return 0;
+            }
+            if (wp == 3) {
+                if (GetTickCount64() >= toastUntil_) {
+                    toastText_.clear();
+                    KillTimer(hwnd_, 3);
+                    toastTimer_ = 0;
+                    InvalidateChrome();
+                }
                 return 0;
             }
             break;
@@ -2373,6 +2757,26 @@ private:
         case WM_LBUTTONDOWN: {
             float scale = GetDpiForWindow(hwnd_) / 96.0f;
             float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale;
+            if (!presentation_ && settings_.workspaceVisible && settings_.workspaceRail &&
+                workspace_.HasRoot() && x < 48.0f) {
+                RECT rc{};
+                GetClientRect(hwnd_, &rc);
+                float h = rc.bottom / scale;
+                float bodyY = (float)kHeaderH + kTabH;
+                float bh = std::max(0.0f, h - kStatusH - bodyY);
+                if (y >= bodyY && y < h - kStatusH) {
+                    if (y > bodyY + bh - 60) {
+                        settings_.workspaceVisible = false;
+                        settings_.workspaceRail = false;
+                    } else if (y > bodyY + bh - 96 || y < bodyY + 56) {
+                        settings_.workspaceRail = false;
+                    }
+                    settings_.Save();
+                    LayoutChildren();
+                    InvalidateChrome();
+                    return 0;
+                }
+            }
             if (y >= kHeaderH && y < kHeaderH + kTabH) {
                 for (auto& h : tabHits_) {
                     if (h.closeRect.Contains(x, y)) {
@@ -2466,6 +2870,7 @@ private:
             ForEachView([](DocView* v) { v->RefreshLayout(); });
             LayoutChildren();
             InvalidateChrome();
+            SyncTutorialToOwner();
             return 0;
         }
         case WM_CLOSE:
@@ -2494,7 +2899,9 @@ private:
         return L"";
     }
     std::wstring TabTitle(const Tab& tab) const {
-        return tab.title.empty() ? PathName(tab.path) : tab.title;
+        std::wstring title = tab.title.empty() ? PathName(tab.path) : tab.title;
+        if (tab.view && tab.view->EditDirty()) title += L"*";
+        return title;
     }
     std::wstring ActiveTitle() const {
         if (active_ >= 0 && active_ < (int)tabs_.size()) return TabTitle(tabs_[(size_t)active_]);
@@ -2559,6 +2966,33 @@ private:
         ev.requestZoom = [this](int dir) {
             if (dir == 0) SetZoom(1.0);
             else SetZoom(settings_.zoom + (dir > 0 ? 0.1 : -0.1));
+        };
+        ev.editToggleRequested = [this] { PostMessageW(hwnd_, WM_COMMAND, CMD_EDIT, 0); };
+        ev.editSaveRequested = [this] { Command(CMD_SAVE_NOTES); };
+        ev.documentSaved = [this, view](uint64_t writeTime) {
+            for (auto& tab : tabs_) {
+                if (tab.view.get() == view) {
+                    tab.fileTime = writeTime;
+                    tab.externalChange = false;
+                    break;
+                }
+            }
+            UpdateTitle();
+            InvalidateChrome();
+        };
+        ev.editStateChanged = [this, view] {
+            if (view == ActiveView()) {
+                LayoutChildren();
+                UpdateTitle();
+                InvalidateChrome();
+            }
+        };
+        ev.editCaretChanged = [this, view](int line, int column) {
+            if (view == ActiveView()) {
+                editLine_ = line;
+                editColumn_ = column;
+                InvalidateChrome();
+            }
         };
         view->SetEvents(std::move(ev));
     }
@@ -2649,6 +3083,32 @@ private:
         case CMD_OPEN_FOLDER: OpenFolderDialog(); break;
         case CMD_PATH: ShowPathDialog(); break;
         case CMD_WORKSPACE: ToggleWorkspace(); break;
+        case CMD_WORKSPACE_RAIL:
+            if (workspace_.HasRoot()) {
+                settings_.workspaceVisible = true;
+                settings_.workspaceRail = true;
+                settings_.Save();
+                LayoutChildren();
+                InvalidateChrome();
+            }
+            break;
+        case CMD_WORKSPACE_EXPAND:
+            if (workspace_.HasRoot()) {
+                settings_.workspaceVisible = true;
+                settings_.workspaceRail = false;
+                settings_.Save();
+                workspace_.SetActivePath(ActivePath(), false);
+                LayoutChildren();
+                InvalidateChrome();
+            }
+            break;
+        case CMD_WORKSPACE_HIDE:
+            settings_.workspaceVisible = false;
+            settings_.workspaceRail = false;
+            settings_.Save();
+            LayoutChildren();
+            InvalidateChrome();
+            break;
         case CMD_REFRESH_WORKSPACE:
             if (workspace_.HasRoot()) {
                 workspace_.Refresh();
@@ -2669,8 +3129,18 @@ private:
         case CMD_PRESENT: TogglePresentation(); break;
         case CMD_RELOAD: if (!ActivePath().empty()) Reload(false); break;
         case CMD_CLOSE_TAB: CloseCurrentTab(); break;
-        case CMD_PREVIEW: if (DocView* v = ActiveView()) v->SetSource(false); break;
-        case CMD_SOURCE: if (DocView* v = ActiveView()) v->SetSource(true); break;
+        case CMD_PREVIEW:
+            if (DocView* v = ActiveView()) {
+                if (v->IsEditing() && !ConfirmEndEdit(v)) break;
+                v->SetSource(false);
+            }
+            break;
+        case CMD_SOURCE:
+            if (DocView* v = ActiveView()) {
+                if (v->IsEditing() && !ConfirmEndEdit(v)) break;
+                v->SetSource(true);
+            }
+            break;
         case CMD_INK:
             if (active_ < 0 || !(ActiveView() && ActiveView()->Doc())) {
                 NewCanvas();
@@ -2689,15 +3159,54 @@ private:
             ForEachView([](DocView* v) { v->ClearAnnotations(); });
             InvalidateChrome();
             break;
+        case CMD_EDIT: {
+            DocView* v = ActiveView();
+            if (!v || !v->Doc()) break;
+            if (v->IsEditing()) {
+                ConfirmEndEdit(v);
+            } else {
+                std::wstring error;
+                if (!v->BeginEdit(&error) && !error.empty()) {
+                    MessageBoxW(hwnd_, TranslateUi(error).c_str(), L"LitheMD",
+                                MB_OK | MB_ICONWARNING);
+                }
+            }
+            InvalidateChrome();
+            break;
+        }
+        case CMD_EDIT_PREVIEW:
+            if (DocView* v = ActiveView(); v && v->IsEditing()) {
+                v->ToggleEditPreview();
+                InvalidateChrome();
+            }
+            break;
+        case CMD_TUTORIAL:
+            ShowTutorial();
+            break;
+        case CMD_TUTORIAL_LIST:
+            ShowTutorialList();
+            break;
         case CMD_SAVE_NOTES:
-            if (DocView* v = ActiveView(); v && v->CanSaveNotes() && v->HasUnsavedNotes()) {
+            if (DocView* v = ActiveView(); v && v->IsEditing()) {
+                std::wstring docError;
+                if (!v->SaveEdit(&docError)) {
+                    std::wstring msg = docError.empty() ? L"保存文档失败" : docError;
+                    MessageBoxW(hwnd_, TranslateUi(msg).c_str(),
+                                L"LitheMD", MB_OK | MB_ICONWARNING);
+                } else {
+                    ShowToast(TranslateUi(L"文档已保存"));
+                    InvalidateChrome();
+                }
+            } else if (DocView* v = ActiveView(); v && v->CanSaveNotes() && v->HasUnsavedNotes()) {
                 std::wstring noteError;
                 if (!v->SaveNotes(&noteError)) {
                     std::wstring msg = noteError.empty() ? L"保存笔记失败" : noteError;
                     MessageBoxW(hwnd_, TranslateUi(msg).c_str(),
                                 L"LitheMD", MB_OK | MB_ICONWARNING);
-                } else
+                } else {
+                    ShowToast(TranslateUi(L"笔记已保存"));
                     InvalidateChrome();
+                }
             }
             break;
         case CMD_PASTE_INK:
@@ -2875,6 +3384,30 @@ private:
         if (changed) InvalidateChrome();
     }
 
+    bool ConfirmEndEdit(DocView* view) {
+        if (!view || !view->IsEditing()) return true;
+        if (!view->EditDirty()) {
+            view->CancelEdit();
+            return true;
+        }
+        int result = lithemd::ui::ShowModal(
+            hwnd_, settings_.theme, L"未保存的修改",
+            L"当前文档有未保存的修改。保存后再退出编辑吗？",
+            { { L"取消", false, false }, { L"不保存", false, true }, { L"保存", true, false } },
+            2, 0);
+        if (result == 0) return false;
+        if (result == 2) {
+            std::wstring error;
+            if (!view->SaveEdit(&error)) {
+                std::wstring msg = error.empty() ? L"保存文档失败" : error;
+                MessageBoxW(hwnd_, TranslateUi(msg).c_str(), L"LitheMD", MB_OK | MB_ICONERROR);
+                return false;
+            }
+        }
+        view->CancelEdit();
+        return true;
+    }
+
     bool ConfirmSaveNotes(DocView* view) {
         if (!view || !view->HasUnsavedNotes() || !view->CanSaveNotes()) return true;
         int result = MessageBoxW(hwnd_,
@@ -2893,6 +3426,9 @@ private:
     }
 
     bool ConfirmCloseAll() {
+        for (auto& tab : tabs_) {
+            if (tab.view && tab.view->IsEditing() && !ConfirmEndEdit(tab.view.get())) return false;
+        }
         bool dirty = false;
         for (auto& tab : tabs_) if (tab.view && tab.view->HasUnsavedNotes() && tab.view->CanSaveNotes()) dirty = true;
         if (!dirty) return true;
@@ -2916,6 +3452,7 @@ private:
 
     void CloseTab(int index) {
         if (index < 0 || index >= (int)tabs_.size()) return;
+        if (!ConfirmEndEdit(tabs_[(size_t)index].view.get())) return;
         if (!ConfirmSaveNotes(tabs_[(size_t)index].view.get())) return;
         RememberTabPosition(index);
         int old = active_;
@@ -2959,7 +3496,8 @@ private:
         int outlineW = outline ? (int)std::lround(kOutlineW * scale) : 0;
         bool workspaceShown = workspace_.hwnd() && workspace_.HasRoot() && settings_.workspaceVisible &&
                               !presentation_;
-        int workspaceW = workspaceShown ? (int)std::lround(248 * scale) : 0;
+        bool workspaceRail = workspaceShown && settings_.workspaceRail;
+        int workspaceW = workspaceShown ? (int)std::lround((workspaceRail ? 48 : 248) * scale) : 0;
         int contentX = presentation_ ? 0 : workspaceW;
         int contentW = std::max(0, bodyW - workspaceW - outlineW);
         int contentBodyY = presentation_ ? 0 : bodyY;
@@ -2995,9 +3533,9 @@ private:
             setVisible(splitView_->hwnd(), false);
         }
         if (workspace_.hwnd()) {
-            if (workspaceShown)
+            if (workspaceShown && !workspaceRail)
                 MoveWindow(workspace_.hwnd(), 0, bodyY, workspaceW, bodyH, FALSE);
-            setVisible(workspace_.hwnd(), workspaceShown);
+            setVisible(workspace_.hwnd(), workspaceShown && !workspaceRail);
         }
         if (outline_.hwnd()) {
             if (outline)
@@ -3131,6 +3669,132 @@ private:
         }
     }
 
+    void UpdateUiTargets() {
+        if (!hwnd_) return;
+        UINT dpi = GetDpiForWindow(hwnd_);
+        float scale = dpi ? dpi / 96.0f : 1.0f;
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        if (buttons_.empty())
+            BuildButtons(client.right / scale);
+        POINT origin{ 0, 0 };
+        ClientToScreen(hwnd_, &origin);
+        auto rectDips = [&](float x, float y, float w, float h) {
+            RECT r{ origin.x + (LONG)std::lround(x * scale),
+                    origin.y + (LONG)std::lround(y * scale),
+                    origin.x + (LONG)std::lround((x + w) * scale),
+                    origin.y + (LONG)std::lround((y + h) * scale) };
+            return r;
+        };
+        for (auto& b : buttons_) {
+            if (b.cmd == CMD_OPEN_MENU)
+                lithemd::ui::SetUiTarget(L"main.open", rectDips(b.rect.x, b.rect.y, b.rect.w, b.rect.h));
+            else if (b.cmd == CMD_SETTINGS)
+                lithemd::ui::SetUiTarget(L"main.settings", rectDips(b.rect.x, b.rect.y, b.rect.w, b.rect.h));
+            else if (b.cmd == CMD_EDIT)
+                lithemd::ui::SetUiTarget(L"main.edit", rectDips(b.rect.x, b.rect.y, b.rect.w, b.rect.h));
+        }
+        lithemd::ui::SetUiTarget(
+            L"main.tabs",
+            rectDips(0, (float)kHeaderH, client.right / scale, (float)kTabH));
+        if (DocView* view = ActiveView(); view && view->hwnd()) {
+            RECT vr{};
+            GetWindowRect(view->hwnd(), &vr);
+            lithemd::ui::SetUiTarget(L"main.content", vr);
+            lithemd::ui::SetUiTarget(L"editor.pane", vr);
+        }
+        if (workspace_.hwnd() && IsWindowVisible(workspace_.hwnd())) {
+            RECT wr{};
+            GetWindowRect(workspace_.hwnd(), &wr);
+            lithemd::ui::SetUiTarget(L"main.workspace", wr);
+        }
+    }
+
+    void SyncTutorialToOwner() {
+        if (!tutorial_ || !tutorial_->active()) return;
+        UpdateUiTargets();
+        tutorial_->SyncToOwner();
+    }
+
+    void ShowTutorial(const std::wstring& id = L"lithemd.getStarted") {
+        if (!hwnd_) return;
+        std::wstring cfg = settings_.configPath.empty() ? Settings::ResolveConfigPath()
+                                                        : settings_.configPath;
+        auto catalog = lithemd::ui::LoadTutorialCatalog(PathDir(cfg));
+        const lithemd::ui::TutorialEntry* entry = nullptr;
+        for (auto& item : catalog) {
+            if (_wcsicmp(item.tutorial.id.c_str(), id.c_str()) == 0) {
+                entry = &item;
+                break;
+            }
+        }
+        if (!entry) {
+            ShowToast(L"没有找到教程");
+            return;
+        }
+        UpdateUiTargets();
+        if (!tutorial_) tutorial_ = std::make_unique<lithemd::ui::TutorialOverlay>();
+        std::wstring tutorialId = entry->tutorial.id;
+        if (settingsWin_ && !tutorialHiddenSettings_ && IsWindowVisible(settingsWin_->hwnd())) {
+            tutorialHiddenSettings_ = settingsWin_->hwnd();
+            ShowWindow(tutorialHiddenSettings_, SW_HIDE);
+        }
+        int startStep = settings_.IsTutorialDone(tutorialId)
+                            ? 0
+                            : (settings_.tutorialProgress.count(tutorialId)
+                                   ? settings_.tutorialProgress[tutorialId]
+                                   : 0);
+        bool started = tutorial_->Start(
+            hwnd_, entry->tutorial, settings_.theme, startStep,
+            [this, tutorialId](int step) {
+                settings_.tutorialProgress[tutorialId] = step;
+                settings_.Save();
+            },
+            [this, tutorialId] {
+                settings_.SetTutorialDone(tutorialId, true);
+                settings_.tutorialProgress.erase(tutorialId);
+                settings_.Save();
+                if (tutorialHiddenSettings_ && IsWindow(tutorialHiddenSettings_)) {
+                    ShowWindow(tutorialHiddenSettings_, SW_SHOW);
+                    SetForegroundWindow(tutorialHiddenSettings_);
+                }
+                tutorialHiddenSettings_ = nullptr;
+                InvalidateChrome();
+            });
+        if (!started && tutorialHiddenSettings_) {
+            ShowWindow(tutorialHiddenSettings_, SW_SHOW);
+            tutorialHiddenSettings_ = nullptr;
+        }
+    }
+
+    void ShowTutorialList() {
+        if (!hwnd_) return;
+        std::wstring cfg = settings_.configPath.empty() ? Settings::ResolveConfigPath()
+                                                        : settings_.configPath;
+        auto catalog = lithemd::ui::LoadTutorialCatalog(PathDir(cfg));
+        if (catalog.empty()) {
+            ShowToast(L"没有可用教程");
+            return;
+        }
+        std::vector<lithemd::ui::DrawerItem> items;
+        for (size_t i = 0; i < catalog.size(); ++i) {
+            lithemd::ui::DrawerItem item;
+            item.id = (int)i + 1;
+            item.title = catalog[i].tutorial.title.empty() ? catalog[i].tutorial.id
+                                                           : catalog[i].tutorial.title;
+            item.subtitle = catalog[i].tutorial.description;
+            item.done = settings_.IsTutorialDone(catalog[i].tutorial.id);
+            items.push_back(std::move(item));
+        }
+        HWND owner = (settingsWin_ && IsWindowVisible(settingsWin_->hwnd()))
+                         ? settingsWin_->hwnd()
+                         : hwnd_;
+        int picked = lithemd::ui::ShowDrawer(owner, settings_.theme, L"教程",
+                                             L"选择要播放的教程；✓ 表示已完成", items);
+        if (picked > 0 && picked <= (int)catalog.size()) {
+            ShowTutorial(catalog[(size_t)(picked - 1)].tutorial.id);
+        }
+    }
     void OpenSettings(bool fullscreenSection = false, bool topmost = false) {
         if (settingsWin_) {
             if (topmost) settingsWin_->SetTopmost(true);
@@ -3192,31 +3856,33 @@ private:
     }
 
     void ShowOpenMenu() {
-        HMENU menu = CreatePopupMenu();
-        if (!menu) return;
-        std::wstring openFile = TranslateUi(L"打开文件");
-        std::wstring openFolder = TranslateUi(L"打开文件夹");
-        AppendMenuW(menu, MF_STRING, CMD_OPEN, openFile.c_str());
-        AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, openFolder.c_str());
+        UpdateUiTargets();
+        std::vector<lithemd::ui::FlyoutItem> items;
+        items.push_back({ CMD_OPEN, TranslateUi(L"打开文件"), true });
+        items.push_back({ CMD_OPEN_FOLDER, TranslateUi(L"打开文件夹"), true });
         if (workspace_.HasRoot()) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            std::wstring toggle = TranslateUi(settings_.workspaceVisible ? L"隐藏工作区" : L"显示工作区");
-            std::wstring refresh = TranslateUi(L"刷新工作区");
-            AppendMenuW(menu, MF_STRING, CMD_WORKSPACE, toggle.c_str());
-            AppendMenuW(menu, MF_STRING, CMD_REFRESH_WORKSPACE, refresh.c_str());
-            if (!ActivePath().empty()) {
-                std::wstring locate = TranslateUi(L"定位当前文件");
-                AppendMenuW(menu, MF_STRING, CMD_LOCATE, locate.c_str());
+            items.push_back({ 0, L"", true });
+            if (!settings_.workspaceVisible) {
+                items.push_back({ CMD_WORKSPACE_EXPAND, TranslateUi(L"显示工作区"), true });
+            } else {
+                if (settings_.workspaceRail)
+                    items.push_back({ CMD_WORKSPACE_EXPAND, TranslateUi(L"展开工作区"), true });
+                else
+                    items.push_back({ CMD_WORKSPACE_RAIL, TranslateUi(L"折叠为图标栏"), true });
+                items.push_back({ CMD_WORKSPACE_HIDE, TranslateUi(L"隐藏工作区"), true });
             }
+            items.push_back({ CMD_REFRESH_WORKSPACE, TranslateUi(L"刷新工作区"), true });
+            if (!ActivePath().empty())
+                items.push_back({ CMD_LOCATE, TranslateUi(L"定位当前文件"), true });
         }
-        SetMenuDefaultItem(menu, CMD_OPEN, FALSE);
-        POINT pt{};
-        GetCursorPos(&pt);
-        SetForegroundWindow(hwnd_);
-        int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-                                     pt.x, pt.y, 0, hwnd_, nullptr);
-        DestroyMenu(menu);
-        if (command) Command(command);
+        RECT anchor{};
+        {
+            POINT pt{};
+            GetCursorPos(&pt);
+            anchor = { pt.x - 8, pt.y - 8, pt.x + 8, pt.y + 8 };
+        }
+        int command = lithemd::ui::ShowFlyout(hwnd_, settings_.theme, anchor, items);
+        if (command > 0) Command(command);
     }
 
     void OpenFileDialog() {
@@ -3267,6 +3933,7 @@ private:
         while (settings_.workspaceHistory.size() > Settings::MaxWorkspaceHistory)
             settings_.workspaceHistory.pop_back();
         settings_.workspaceVisible = show;
+        settings_.workspaceRail = false;
         settings_.Save();
         if (home_) home_->SetWorkspaceHistory(settings_.workspaceHistory);
         workspace_.SetActivePath(ActivePath(), false);
@@ -3277,6 +3944,7 @@ private:
     void ToggleWorkspace() {
         if (settings_.workspaceVisible) {
             settings_.workspaceVisible = false;
+            settings_.workspaceRail = false;
             settings_.Save();
             LayoutChildren();
             InvalidateChrome();
@@ -3287,6 +3955,7 @@ private:
             return;
         }
         settings_.workspaceVisible = true;
+        settings_.workspaceRail = false;
         settings_.Save();
         workspace_.SetActivePath(ActivePath(), false);
         LayoutChildren();
@@ -3585,6 +4254,15 @@ private:
             }
             return;
         }
+        if (!automatic && !ConfirmEndEdit(tab->view.get())) return;
+        if (automatic && tab->view->IsEditing()) {
+            if (tab->view->EditDirty()) {
+                tab->externalChange = true;
+                InvalidateChrome();
+                return;
+            }
+            tab->view->CancelEdit();
+        }
         if (!automatic && !ConfirmSaveNotes(tab->view.get())) return;
         loading_ = true;
         bool wasSource = tab->view->IsSource();
@@ -3666,6 +4344,14 @@ private:
         }
         if (view && view->HasUnsavedNotes()) s += L"  ·  笔记未保存";
         if (view && !view->NotesError().empty()) s += L"  ·  笔记文件异常";
+        if (view && view->IsEditing()) {
+            s += L"  ·  编辑中";
+            if (view->EditDirty()) s += L"  ·  未保存";
+            if (editLine_ > 0) {
+                s += L"  ·  行 " + std::to_wstring(editLine_);
+                if (editColumn_ > 0) s += L" 列 " + std::to_wstring(editColumn_);
+            }
+        }
         if (active_ >= 0 && active_ < (int)tabs_.size() && tabs_[(size_t)active_].externalChange)
             s += L"  ·  文件已在外部修改";
         return s;
@@ -3677,6 +4363,10 @@ private:
         DocView* view = ActiveView();
         Document* doc = view ? view->Doc() : nullptr;
         if (doc) {
+            if (view->IsEditing()) {
+                s += L"  ·  编辑中";
+                if (view->EditPreviewVisible()) s += L"  ·  实时预览";
+            }
             if (view->IsSource()) s += L"  ·  源码";
             else if (doc->kind == DocKind::Json) s += L"  ·  JSON 树";
             else if (doc->kind == DocKind::Csv || doc->kind == DocKind::Xlsx || doc->kind == DocKind::Xls)
@@ -3730,9 +4420,18 @@ private:
             addRight(CMD_JSON_COLLAPSE, 48, L"折叠", L"", false, false, true, 85);
             addRight(CMD_JSON_EXPAND, 48, L"展开", L"", false, false, true, 84);
         }
-        if (view && view->CanSource() && doc && doc->kind != DocKind::Text) {
+        bool editing = view && view->IsEditing();
+        if (view && view->CanSource() && doc && doc->kind != DocKind::Text && !editing) {
             addRight(CMD_SOURCE, 46, L"源码", L"", false, view->IsSource(), true, 55);
             addRight(CMD_PREVIEW, 46, L"预览", L"", false, !view->IsSource(), true, 55);
+        }
+        if (editing && doc && doc->kind == DocKind::Markdown) {
+            addRight(CMD_EDIT_PREVIEW, 54, view->EditPreviewVisible() ? L"仅编辑" : L"分屏",
+                     L"", false, view->EditPreviewVisible(), true, 46);
+        }
+        if (view && (view->CanEdit() || view->IsEditing())) {
+            addRight(CMD_EDIT, 50, view->IsEditing() ? L"完成" : L"编辑", L"", false,
+                     view->IsEditing(), true, 45);
         }
         addRight(CMD_ZOOM_OUT, 30, L"A−", L"", false, false, true, 90);
         addRight(CMD_ZOOM_RESET, 42, std::to_wstring((int)std::lround(settings_.zoom * 100)) + L"%",
@@ -3743,7 +4442,9 @@ private:
         addRight(CMD_TOC, 46, L"大纲", L"\uE8FD", true, outlineWanted_,
                  active_ >= 0 && view && view->CanOutline(), 80);
         addRight(CMD_SAVE_NOTES, 50, L"保存", L"\uE74E", true, false,
-                 view && view->CanSaveNotes() && view->HasUnsavedNotes(), 20);
+                 view && ((view->IsEditing() && view->EditDirty()) ||
+                          (view->CanSaveNotes() && view->HasUnsavedNotes())),
+                 20);
         addRight(CMD_EXPORT, 50, L"导出", L"", false, false,
                  active_ >= 0 && view && view->Doc(), 25);
         addRight(CMD_THEME, 46, settings_.dark ? L"浅色" : L"深色",
@@ -3855,45 +4556,155 @@ private:
         float y = (float)kHeaderH;
         c.FillRect(0, y, viewW, kTabH, p.surface);
         c.FillRect(0, y + kTabH - 1, viewW, 1, p.border);
+
+        struct TabDesc {
+            int index = -1;
+            bool home = false;
+            bool active = false;
+            std::wstring title;
+            float width = 0;
+        };
+        std::vector<TabDesc> desc;
+        desc.reserve(tabs_.size() + 1);
+        auto add = [&](int index, bool home, bool active, std::wstring title) {
+            TabDesc d;
+            d.index = index;
+            d.home = home;
+            d.active = active;
+            d.title = std::move(title);
+            d.width = home ? 78.0f
+                           : Clampf(c.MeasureText(d.title, 12.0f, false, false, 400, false) + 44.0f,
+                                    108.0f, 210.0f);
+            desc.push_back(std::move(d));
+        };
+        add(-1, true, active_ < 0, L"主页");
+        for (size_t i = 0; i < tabs_.size(); i++)
+            add((int)i, false, active_ == (int)i, TabTitle(tabs_[i]));
+
+        float total = 0;
+        for (auto& d : desc) total += d.width + 4.0f;
+        tabTotal_ = total;
+        float maxScroll = std::max(0.0f, tabTotal_ - (viewW - 16.0f));
+        tabScroll_ = Clampf(tabScroll_, 0.0f, maxScroll);
+
         tabHits_.clear();
-        float x = 8 - tabScroll_;
-        auto draw = [&](int index, bool home, bool active, const std::wstring& title) {
-            float tw = home ? 78.0f : Clampf(c.MeasureText(title, 12.0f, false, false, 400, false) + 44.0f, 108.0f, 210.0f);
-            DRect r{ x, y + 4, tw, kTabH - 8 };
+        float x = 8.0f - tabScroll_;
+        DRect activeTabRect{};
+        bool hasActiveTab = false;
+        for (auto& d : desc) {
+            DRect r{ x, y + 4, d.width, kTabH - 8 };
             if (r.x + r.w > 0 && r.x < viewW) {
-                bool hover = hoverTab_ == index;
-                if (active) c.FillRound(r.x, r.y, r.w, r.h, 5, p.bg);
-                else if (hover) c.FillRound(r.x, r.y, r.w, r.h, 5, p.hover);
-                if (active) c.StrokeRound(r.x, r.y, r.w, r.h, 5, p.border);
-                float textW = r.w - (home ? 22.0f : 30.0f);
-                c.DrawText(FitText(c, title, 12.0f, active, textW), r.x + 10, r.y, textW, r.h, 12.0f,
-                           active ? p.fg : p.muted, active, false,
-                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                bool hover = hoverTab_ == d.index;
+                if (d.active) {
+                    c.FillRound(r.x, r.y, r.w, r.h, 5, p.bg);
+                    c.StrokeRound(r.x, r.y, r.w, r.h, 5, p.border);
+                    activeTabRect = r;
+                    hasActiveTab = true;
+                } else if (hover) {
+                    c.FillRound(r.x, r.y, r.w, r.h, 5, p.hover);
+                }
+                float textW = r.w - (d.home ? 22.0f : 30.0f);
+                c.DrawText(FitText(c, d.title, 12.0f, d.active, textW), r.x + 10, r.y, textW,
+                           r.h, 12.0f, d.active ? p.fg : p.muted, d.active, false,
+                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                           false);
                 DRect closeR{};
-                if (!home) {
+                if (!d.home) {
                     closeR = { r.x + r.w - 24, r.y + (r.h - 20) / 2, 20, 20 };
-                    bool ch = hoverTab_ == index && hoverTabClose_;
+                    bool ch = hoverTab_ == d.index && hoverTabClose_;
                     if (ch) c.FillRound(closeR.x, closeR.y, closeR.w, closeR.h, 4, p.hover);
                     c.DrawText(L"×", closeR.x, closeR.y - 1, closeR.w, closeR.h, 14.0f,
                                ch ? p.fg : p.muted, false, false,
-                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                               false);
                 }
                 TabHit hit;
-                hit.index = index;
-                hit.home = home;
+                hit.index = d.index;
+                hit.home = d.home;
                 hit.rect = r;
                 hit.closeRect = closeR;
                 tabHits_.push_back(hit);
             }
-            x += tw + 4;
-        };
-        draw(-1, true, active_ < 0, L"主页");
-        for (size_t i = 0; i < tabs_.size(); i++)
-            draw((int)i, false, active_ == (int)i, TabTitle(tabs_[i]));
-        tabTotal_ = x + tabScroll_ - 8;
-        float maxScroll = std::max(0.0f, tabTotal_ - (viewW - 16.0f));
-        if (tabScroll_ < 0) tabScroll_ = 0;
-        if (tabScroll_ > maxScroll) tabScroll_ = maxScroll;
+            x += d.width + 4.0f;
+        }
+        if (hasActiveTab) SetTabIndicatorTarget(activeTabRect.x, activeTabRect.w);
+        if (tabIndicatorReady_) {
+            float lineW = std::max(6.0f, tabIndicatorW_ - 16.0f);
+            c.FillRound(tabIndicatorX_ + 8, y + kTabH - 3.5f, lineW, 2.5f, 1.25f, p.accent);
+        }
+    }
+
+    void SetTabIndicatorTarget(float x, float width) {
+        if (width <= 0) return;
+        if (!tabIndicatorReady_) {
+            tabIndicatorX_ = tabIndicatorTargetX_ = x;
+            tabIndicatorW_ = tabIndicatorTargetW_ = width;
+            tabIndicatorReady_ = true;
+            return;
+        }
+        if (std::abs(x - tabIndicatorTargetX_) < 0.5f &&
+            std::abs(width - tabIndicatorTargetW_) < 0.5f)
+            return;
+        tabIndicatorTargetX_ = x;
+        tabIndicatorTargetW_ = width;
+        if (lithemd::ui::anim::ReducedMotion()) {
+            tabIndicatorX_ = x;
+            tabIndicatorW_ = width;
+            return;
+        }
+        if (!tabAnimTimer_ && hwnd_) {
+            tabAnimLast_ = GetTickCount64();
+            tabAnimTimer_ = SetTimer(hwnd_, 2, 15, nullptr);
+        }
+    }
+
+    void AnimateTabIndicator() {
+        if (!tabAnimTimer_ || !hwnd_) return;
+        ULONGLONG now = GetTickCount64();
+        float dt = (float)(now - tabAnimLast_) / 1000.0f;
+        tabAnimLast_ = now;
+        tabIndicatorX_ = lithemd::ui::anim::Approach(
+            tabIndicatorX_, tabIndicatorTargetX_, dt, lithemd::ui::tokens::MotionIndicatorMs);
+        tabIndicatorW_ = lithemd::ui::anim::Approach(
+            tabIndicatorW_, tabIndicatorTargetW_, dt, lithemd::ui::tokens::MotionIndicatorMs);
+        if (std::abs(tabIndicatorX_ - tabIndicatorTargetX_) < 0.4f &&
+            std::abs(tabIndicatorW_ - tabIndicatorTargetW_) < 0.4f) {
+            tabIndicatorX_ = tabIndicatorTargetX_;
+            tabIndicatorW_ = tabIndicatorTargetW_;
+            KillTimer(hwnd_, 2);
+            tabAnimTimer_ = 0;
+        }
+        RECT rc{};
+        GetClientRect(hwnd_, &rc);
+        RECT strip{0, (LONG)std::lround(kHeaderH * lithemd::ui::anim::ScaleForWindow(hwnd_)),
+                   rc.right,
+                   (LONG)std::lround((kHeaderH + kTabH) * lithemd::ui::anim::ScaleForWindow(hwnd_))};
+        InvalidateRect(hwnd_, &strip, FALSE);
+    }
+
+    void ShowToast(std::wstring text, UINT durationMs = 2600) {
+        toastText_ = std::move(text);
+        toastUntil_ = GetTickCount64() + durationMs;
+        if (!toastTimer_ && hwnd_) toastTimer_ = SetTimer(hwnd_, 3, 150, nullptr);
+        InvalidateChrome();
+    }
+
+    void DrawWorkspaceRail(Canvas& c) {
+        if (presentation_ || !settings_.workspaceVisible || !settings_.workspaceRail ||
+            !workspace_.HasRoot())
+            return;
+        auto& p = c.palette();
+        float h = c.heightDip();
+        float y = (float)kHeaderH + kTabH;
+        float bh = std::max(0.0f, h - kStatusH - y);
+        c.FillRect(0, y, 48, bh, p.surface);
+        c.FillRect(47, y, 1, bh, p.border);
+        c.DrawIcon(L"\uE8B7", 12, y + 12, 24, 24, 16, p.accent);
+        c.DrawText(L"文件", 0, y + 36, 48, 16, 9.0f, p.muted, false, false,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        c.FillRect(8, y + bh - 92, 32, 1, p.border);
+        c.DrawIcon(L"\uE76C", 12, y + bh - 78, 24, 24, 12, p.muted);
+        c.DrawIcon(L"\uE711", 12, y + bh - 42, 24, 24, 12, p.muted);
     }
 
     void PaintChrome() {
@@ -3941,6 +4752,7 @@ private:
         }
         for (auto& b : buttons_) DrawButton(c, b);
         DrawTabs(c, w);
+        DrawWorkspaceRail(c);
 
         float statusY = h - kStatusH;
         c.FillRect(0, statusY, w, kStatusH, p.bg);
@@ -3954,6 +4766,21 @@ private:
         if (rightW < w - 100)
             c.DrawText(right, w - rightW - 16, statusY + 1, rightW + 2, kStatusH - 2, 11.0f, p.muted, false, false,
                        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        if (!toastText_.empty()) {
+            float tw = std::min(w - 48.0f,
+                                c.MeasureText(toastText_, lithemd::ui::tokens::FontBodySm, false,
+                                              false, 100000.0f, false) +
+                                    40.0f);
+            tw = std::max(tw, 120.0f);
+            float tx = (w - tw) * 0.5f;
+            float ty = statusY - 44.0f;
+            c.FillRound(tx, ty, tw, 32.0f, lithemd::ui::tokens::RadiusCard, p.surface);
+            c.StrokeRound(tx, ty, tw, 32.0f, lithemd::ui::tokens::RadiusCard, p.border);
+            c.DrawText(toastText_, tx + 16, ty, tw - 32, 32, lithemd::ui::tokens::FontBodySm,
+                       p.fg, false, false, DWRITE_TEXT_ALIGNMENT_CENTER,
+                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        }
+        UpdateUiTargets();
         c.End();
     }
 
@@ -3981,6 +4808,8 @@ private:
     std::unique_ptr<DocView> home_;
     std::vector<Tab> tabs_;
     int active_ = -1;
+    int editLine_ = 0;
+    int editColumn_ = 0;
     OutlineView outline_;
     WorkspaceView workspace_;
     FileWatcher watcher_;
@@ -3994,6 +4823,8 @@ private:
     WINDOWPLACEMENT savedPlacement_{};
     bool placementSaved_ = false;
     SettingsWindow* settingsWin_ = nullptr;
+    std::unique_ptr<lithemd::ui::TutorialOverlay> tutorial_;
+    HWND tutorialHiddenSettings_ = nullptr;
     std::unique_ptr<FullscreenInkOverlay> overlay_;
     std::vector<HeaderBtn> buttons_;
     std::vector<TabHit> tabHits_;
@@ -4004,6 +4835,16 @@ private:
     bool hoverTabClose_ = false;
     float tabScroll_ = 0;
     float tabTotal_ = 0;
+    float tabIndicatorX_ = 0;
+    float tabIndicatorW_ = 0;
+    float tabIndicatorTargetX_ = 0;
+    float tabIndicatorTargetW_ = 0;
+    bool tabIndicatorReady_ = false;
+    UINT_PTR tabAnimTimer_ = 0;
+    ULONGLONG tabAnimLast_ = 0;
+    std::wstring toastText_;
+    ULONGLONG toastUntil_ = 0;
+    UINT_PTR toastTimer_ = 0;
 };
 
 void MainWindow::OpenArchive(const std::wstring& path) {

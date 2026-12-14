@@ -1340,6 +1340,7 @@ static Palette MakeLight() {
     p.dark = false;
     p.bg = HexColor(L"#FFFFFF");
     p.surface = HexColor(L"#F6F8FA");
+    p.surfaceAlt = HexColor(L"#FBFCFD");
     p.fg = HexColor(L"#1F2328");
     p.muted = HexColor(L"#59636E");
     p.border = HexColor(L"#D8DEE4");
@@ -1370,6 +1371,7 @@ static Palette MakeDark() {
     p.dark = true;
     p.bg = HexColor(L"#0D1117");
     p.surface = HexColor(L"#161B22");
+    p.surfaceAlt = HexColor(L"#11161D");
     p.fg = HexColor(L"#E6EDF3");
     p.muted = HexColor(L"#9198A1");
     p.border = HexColor(L"#30363D");
@@ -1400,6 +1402,7 @@ static Palette MakeWarm() {
     p.dark = false;
     p.bg = HexColor(L"#FBF7F0");
     p.surface = HexColor(L"#F3EDE3");
+    p.surfaceAlt = HexColor(L"#F8F3EB");
     p.fg = HexColor(L"#2B2622");
     p.muted = HexColor(L"#6B6258");
     p.border = HexColor(L"#DED3C4");
@@ -1430,6 +1433,7 @@ static Palette MakeGreen() {
     p.dark = false;
     p.bg = HexColor(L"#F2F8F2");
     p.surface = HexColor(L"#E4F0E4");
+    p.surfaceAlt = HexColor(L"#EBF5EB");
     p.fg = HexColor(L"#1E2B1E");
     p.muted = HexColor(L"#5A6B5A");
     p.border = HexColor(L"#C3D8C3");
@@ -1721,6 +1725,7 @@ Settings Settings::Load() {
     bool presetsLoaded = false;
     bool hadCustomColors = false;
     bool themeLoaded = false;
+    int legacyTutorialDone = -1;
     std::wstring cfgText;
     std::vector<uint8_t> bytes;
     if (FileExists(s.configPath) && ReadFileBytes(s.configPath, bytes)) {
@@ -1761,6 +1766,10 @@ Settings Settings::Load() {
                 else if (key == L"workspacevisible") {
                     std::wstring v = ToLower(NodeText(&m.second));
                     s.workspaceVisible = (v == L"true" || v == L"1");
+                }
+                else if (key == L"workspacerail") {
+                    std::wstring v = ToLower(NodeText(&m.second));
+                    s.workspaceRail = (v == L"true" || v == L"1");
                 }
                 else if (key == L"backgroundimage" || key == L"background")
                     s.backgroundImage = NodeText(&m.second);
@@ -1829,6 +1838,39 @@ Settings Settings::Load() {
                 }
                 else if (key == L"uilanguage" || key == L"interfacelanguage")
                     s.uiLanguage = NodeText(&m.second);
+                else if (key == L"tutorials" && m.second.kind == JKind::Object) {
+                    s.tutorialState.clear();
+                    for (auto& tm : m.second.members) {
+                        if (tm.first.empty()) continue;
+                        int done = 0;
+                        if (tm.second.kind == JKind::Bool) done = tm.second.boolean ? 1 : 0;
+                        else if (tm.second.kind == JKind::Number) done = tm.second.number >= 1 ? 1 : 0;
+                        else {
+                            std::wstring v = ToLower(NodeText(&tm.second));
+                            done = (v == L"true" || v == L"1") ? 1 : 0;
+                        }
+                        s.tutorialState[tm.first] = done;
+                    }
+                }
+                else if (key == L"tutorialprogress" && m.second.kind == JKind::Object) {
+                    s.tutorialProgress.clear();
+                    for (auto& tm : m.second.members) {
+                        if (tm.first.empty() || tm.second.kind != JKind::Number) continue;
+                        int step = (int)tm.second.number;
+                        if (step >= 0) s.tutorialProgress[tm.first] = step;
+                    }
+                }
+                else if (key == L"tutorialcompleted") {
+                    std::wstring v = ToLower(NodeText(&m.second));
+                    legacyTutorialDone = (v == L"true" || v == L"1" ||
+                                          (m.second.kind == JKind::Number && m.second.number >= 1))
+                                             ? 1
+                                             : 0;
+                }
+                else if (key == L"tutorialseen") {
+                    std::wstring v = ToLower(NodeText(&m.second));
+                    if (legacyTutorialDone < 0) legacyTutorialDone = (v == L"true" || v == L"1") ? 1 : 0;
+                }
                 else if (key == L"documentlanguage" || key == L"doclanguage" || key == L"language")
                     s.documentLanguage = ParseLanguage(NodeText(&m.second));
                 else if (key == L"shortcuts" && m.second.kind == JKind::Object) {
@@ -1889,6 +1931,10 @@ Settings Settings::Load() {
         s.inkPresets.push_back(s.customColors[0]);
         s.inkPresets.push_back(s.customColors[1]);
     }
+    if (s.tutorialState.find(L"lithemd.getStarted") == s.tutorialState.end() &&
+        legacyTutorialDone >= 0) {
+        s.tutorialState[L"lithemd.getStarted"] = legacyTutorialDone;
+    }
     if (!themeLoaded) s.theme = s.dark ? L"dark" : L"blue";
     s.Clamp();
     if (!FileExists(s.configPath)) s.Save();
@@ -1914,6 +1960,7 @@ bool Settings::Save() {
     out += L"],\n";
     out += L"  \"workspaceRoot\": " + JsonEscape(workspaceRoot) + L",\n";
     out += std::wstring(L"  \"workspaceVisible\": ") + (workspaceVisible ? L"true" : L"false") + L",\n";
+    out += std::wstring(L"  \"workspaceRail\": ") + (workspaceRail ? L"true" : L"false") + L",\n";
     out += L"  \"backgroundImage\": " + JsonEscape(backgroundImage) + L",\n";
     out += L"  \"backgroundId\": " + JsonEscape(backgroundImageId) + L",\n";
     out += L"  \"backgroundOpacity\": " + std::to_wstring(backgroundOpacity) + L",\n";
@@ -1951,6 +1998,30 @@ bool Settings::Save() {
     out += std::wstring(L"  \"fullscreenTwoFingerPan\": ") +
            (fullscreenTwoFingerPan ? L"true" : L"false") + L",\n";
     out += L"  \"uiLanguage\": " + JsonEscape(uiLanguage) + L",\n";
+    out += L"  \"tutorials\": {";
+    if (tutorialState.empty()) out += L"},\n";
+    else {
+        out += L"\n";
+        size_t index = 0;
+        for (auto& kv : tutorialState) {
+            out += L"    " + JsonEscape(kv.first) + L": " + std::to_wstring(kv.second ? 1 : 0);
+            if (++index < tutorialState.size()) out += L",";
+            out += L"\n";
+        }
+        out += L"  },\n";
+    }
+    out += L"  \"tutorialProgress\": {";
+    if (tutorialProgress.empty()) out += L"},\n";
+    else {
+        out += L"\n";
+        size_t index = 0;
+        for (auto& kv : tutorialProgress) {
+            out += L"    " + JsonEscape(kv.first) + L": " + std::to_wstring(std::max(0, kv.second));
+            if (++index < tutorialProgress.size()) out += L",";
+            out += L"\n";
+        }
+        out += L"  },\n";
+    }
     out += L"  \"documentLanguage\": \"" + LanguageConfigName(documentLanguage) + L"\",\n";
     out += L"  \"shortcutsVersion\": 1,\n";
     out += L"  \"shortcuts\": {";
@@ -2007,6 +2078,16 @@ bool Settings::RecentBlocked(const std::wstring& path) const {
     for (auto& p : recentBlocked)
         if (_wcsicmp(p.c_str(), full.c_str()) == 0) return true;
     return false;
+}
+
+bool Settings::IsTutorialDone(const std::wstring& id) const {
+    auto it = tutorialState.find(id);
+    return it != tutorialState.end() && it->second != 0;
+}
+
+void Settings::SetTutorialDone(const std::wstring& id, bool done) {
+    if (id.empty()) return;
+    tutorialState[id] = done ? 1 : 0;
 }
 
 void Settings::AddRecent(const std::wstring& path) {

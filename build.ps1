@@ -6,6 +6,12 @@ $build = Join-Path $root 'build'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $build | Out-Null
 
+$boundaryCheck = Join-Path $root 'tools\check-core-boundaries.ps1'
+if (Test-Path $boundaryCheck) {
+    & $boundaryCheck
+    if ($LASTEXITCODE -ne 0) { throw 'core boundary check failed' }
+}
+
 function Archive-Dist {
     if (!(Test-Path -LiteralPath $dist)) { return }
     $archiveRoot = Join-Path $root '.old'
@@ -73,7 +79,7 @@ if (-not $cxx -or -not $gcc -or -not $windres) {
 
 $defs = @('-DUNICODE', '-D_UNICODE', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-D_WIN32_WINNT=0x0A00',
           '-ffunction-sections', '-fdata-sections')
-$common = @('-std=c++20', '-finput-charset=UTF-8') + $defs
+$common = @('-std=c++20', '-finput-charset=UTF-8', ('-I' + (Join-Path $root 'src'))) + $defs
 
 Write-Host 'compiling miniz...'
 $minizObject = Join-Path $build 'miniz.o'
@@ -87,10 +93,13 @@ foreach ($opt in @(@('-O2',@()), @('-O2',@('-fno-reorder-blocks','-fno-reorder-b
 if (-not $minizBuilt) { throw 'miniz compile failed' }
 
 $objects = @($minizObject)
-$sources = Get-ChildItem (Join-Path $root 'src\*.cpp') | Sort-Object Name
+$srcRoot = Join-Path $root 'src'
+$sources = Get-ChildItem $srcRoot -Recurse -Filter '*.cpp' | Sort-Object FullName
 if ($sources.Count -eq 0) { throw 'no source files found' }
 foreach ($src in $sources) {
-    $obj = Join-Path $build ($src.BaseName + '.o')
+    $rel = $src.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
+    $objName = ($rel -replace '[\\/]', '_') -replace '\.cpp$', '.o'
+    $obj = Join-Path $build $objName
     Write-Host ("CC  " + $src.Name)
     $attempts = @(
         @{ Opt = '-O2'; Extra = @(); Label = '-O2' },

@@ -2,6 +2,7 @@
 #pragma once
 #include "common.h"
 #include "json.h"
+#include "core/text_codec.h"
 #include <memory>
 #include <vector>
 #include <string>
@@ -103,6 +104,8 @@ struct GridModel {
 
 struct Document {
     DocKind kind = DocKind::None;
+    lithemd::core::Bom bom = lithemd::core::Bom::None;
+    lithemd::core::Eol eol = lithemd::core::Eol::Lf;
     std::wstring path;
     std::wstring title;
     std::wstring subtitle;

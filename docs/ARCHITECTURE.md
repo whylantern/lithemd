@@ -14,8 +14,23 @@ UI 层
   workspace_view.cpp      工作区树绘制与交互
   archive_window.cpp      ZIP 浏览、预览、解压窗口
   dialogs.cpp             路径输入、密码输入、文件夹选择
+  ui/ui_tokens.h          设计 token（间距/圆角/字号/动效）
+  ui/ui_anim.*            动效调度、减少动效
+  ui/editor_pane.*        源码编辑 + 预览 + 分隔条
+  ui/markdown_preview.*   文本 -> 只读 Document
+  ui/tutorial_overlay.*   教程卡片 + 四块遮罩
+  ui/tutorial_catalog.*   内置/外部教程目录
+  ui/ui_components.*      Modal / Popconfirm
+  ui/ui_overlay.*         遮罩/DPI/局部消息循环公共层
+  ui/drawer.*             右侧抽屉
+  ui/flyout.*             自绘菜单 + 安全三角
+  ui/ui_ids.*             稳定 UI 目标矩形
 
 Core 层
+  core/text_types.h       TextEncoding / DocLanguage
+  core/edit_session.*     编辑状态、脏标记、大小限制
+  core/text_codec.*       UTF/BOM/换行；传统代码页回调
+  core/tutorial_model.*   教程 JSON 模型
   path_util.cpp           用户路径解析
   workspace_model.cpp     懒加载目录树
   archive_reader.cpp      ZIP 目录、解密、解压
@@ -25,7 +40,9 @@ Core 层
   workspace_model.cpp     工作区历史与懒加载目录树
   common.cpp              Settings/Recent/路径/编码等基础能力
 
-Platform / 第三方
+Platform 层
+  platform/win32/file_atomic.*   原子保存
+  platform/win32/legacy_codec.*  传统代码页转换
   Direct2D/DirectWrite、WIC、BCrypt、Win32 文件系统
   vendor/miniz.c          仅 Deflate/内存解压
 ```
@@ -162,6 +179,35 @@ ZipCrypto 密码优先按 UTF-8 尝试，再按系统 ANSI 尝试；AES 使用 U
   -> LoadDocument (Core)
   -> DocView::SetDocument
   -> 记录最近文件 + 启动 FileWatcher
+```
+
+### 编辑 / 预览 / 保存
+
+```text
+Ctrl+E / 工具栏“编辑”
+  -> DocView::BeginEdit
+  -> core::EditSession::Start
+  -> ui::EditorPane（原生 EDIT + 预览 DocView）
+
+EDIT EN_CHANGE
+  -> EditSession::SetText（脏标记）
+  -> 220ms 防抖
+  -> ui::BuildMarkdownPreview
+  -> 预览 DocView::SetDocument(preserveScroll)
+
+Ctrl+S / 保存按钮
+  -> EditSession::Encode（原编码/BOM/换行）
+  -> platform::SaveFileAtomic
+  -> DocView 更新 Document + 重建 Markdown 块
+  -> MainWindow 更新 fileTime / 标题 / 状态栏
+```
+
+### 设置
+
+```text
+SettingsWindow（左侧 Rail + 右侧长页）
+  -> 分区导航滚动到固定锚点
+  -> 控件仍写现有 Settings；config.json 格式不变
 ```
 
 ### 打开 ZIP

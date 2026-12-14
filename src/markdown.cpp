@@ -1364,7 +1364,7 @@ std::vector<Inline> HighlightCode(const std::wstring& code, const std::wstring& 
                             add(tag.substr(p, e - p + 1), InlineRole::CodeString);
                             p = e + 1;
                         } else if (iswalpha(tag[p]) || tag[p] == L'/' || tag[p] == L'!' || tag[p] == L'?') {
-                            size_t e = p;
+                            size_t e = p + 1;
                             while (e < tag.size() && (iswalpha(tag[e]) || iswdigit(tag[e]) || tag[e] == L'-' || tag[e] == L':' || tag[e] == L'_')) e++;
                             add(tag.substr(p, e - p), InlineRole::CodeKeyword);
                             p = e;

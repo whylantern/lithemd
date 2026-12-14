@@ -1,0 +1,22 @@
+{
+  "id": "lithemd.editing",
+  "version": 1,
+  "title": "编辑与保存",
+  "description": "源码编辑、实时预览与原子保存。",
+  "steps": [
+    {
+      "id": "enter",
+      "title": "进入编辑",
+      "content": "打开 Markdown 或纯文本后按 Ctrl+E：左侧输入，右侧实时预览；Text 文件没有预览。",
+      "target": "main.tabs",
+      "actions": [ { "kind": "next", "label": "下一步" } ]
+    },
+    {
+      "id": "save",
+      "title": "保存",
+      "content": "Ctrl+S 原子保存。LitheMD 会保持原编码、BOM 和 CRLF/LF 换行；超过 8 MiB 的文件不进入编辑。",
+      "target": "main.content",
+      "actions": [ { "kind": "next", "label": "完成" } ]
+    }
+  ]
+}

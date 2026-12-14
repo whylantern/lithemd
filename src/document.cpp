@@ -617,6 +617,9 @@ static std::unique_ptr<Document> LoadDocumentImpl(const std::wstring& pathIn, st
     doc->encodingConfidence = decoded.confidence;
     doc->encodingRepaired = decoded.repaired;
     doc->encodingUncertain = decoded.uncertain;
+    doc->eol = lithemd::core::DetectEol(decoded.text);
+    size_t bomBytes = 0;
+    doc->bom = lithemd::core::DetectBom(bytes, &bomBytes);
     doc->lines = CountLines(doc->text);
 
     DocKind kind = DetectKind(path, doc->text);

@@ -12,7 +12,9 @@
 #include <vector>
 #include <cstdint>
 
-inline constexpr wchar_t kAppVersion[] = L"2.5.1.0";
+#include "core/text_types.h"
+
+inline constexpr wchar_t kAppVersion[] = L"2.6.0.0";
 
 // ------------------------------------------------------------------ strings
 std::wstring WideFromUtf8(const std::string& s);
@@ -80,7 +82,7 @@ std::vector<Color> DefaultInkPresets();
 
 struct Palette {
     bool dark = false;
-    Color bg, surface, fg, muted, border, codeBg, accent, accentSoft, hover, tableHead;
+    Color bg, surface, surfaceAlt, fg, muted, border, codeBg, accent, accentSoft, hover, tableHead;
     Color danger, dangerSoft, quoteBar, selection;
     Color codeKeyword, codeString, codeNumber, codeComment, codeType, codePunct;
     Color jsonKey, jsonString, jsonNumber, jsonBool, jsonNull;
@@ -107,34 +109,7 @@ bool IsCodeTextPath(const std::wstring& path);
 DocKind DetectKind(const std::wstring& path, const std::wstring& text);
 
 // Text decoding. Auto means "UTF-8 first, then BOM/heuristic detection".
-enum class TextEncoding : int {
-    Auto = 0,
-    Utf8,
-    Utf16LE,
-    Utf16BE,
-    Utf32LE,
-    Utf32BE,
-    Gb18030,
-    Gbk,
-    Big5,
-    ShiftJis,
-    EucKr,
-    Windows1252,
-    Windows1251,
-    Windows1250,
-    Latin1,
-    Ansi
-};
-
-// Document language is used as a hint when ranking legacy encodings.
-enum class DocLanguage : int {
-    Auto = 0,
-    SimplifiedChinese,
-    TraditionalChinese,
-    Japanese,
-    Korean,
-    Western
-};
+// TextEncoding / DocLanguage are defined in core/text_types.h.
 
 constexpr UINT ShortcutCtrl = 1;
 constexpr UINT ShortcutAlt = 2;
@@ -190,6 +165,7 @@ struct Settings {
     std::vector<std::wstring> workspaceHistory;
     std::wstring workspaceRoot;
     bool workspaceVisible = false;
+    bool workspaceRail = false;
     std::wstring backgroundImage;
     std::wstring backgroundImageId;
     int backgroundOpacity = 15;
@@ -230,6 +206,8 @@ struct Settings {
     static constexpr int MinFullscreenEraserSize = 6;
     static constexpr int MaxFullscreenEraserSize = 64;
     std::wstring uiLanguage = L"zh-CN";
+    std::map<std::wstring, int> tutorialState;
+    std::map<std::wstring, int> tutorialProgress;
     static constexpr int MinCanvasSize = 256;
     static constexpr int MaxCanvasSize = 8192;
     static constexpr int MinBackgroundOpacity = 5;
@@ -252,6 +230,8 @@ struct Settings {
     void RemoveRecent(const std::wstring& path);
     void ClearRecent();
     bool RecentBlocked(const std::wstring& path) const;
+    bool IsTutorialDone(const std::wstring& id) const;
+    void SetTutorialDone(const std::wstring& id, bool done);
     void AddWorkspace(const std::wstring& path);
     void ClearWorkspaces();
     void Clamp();

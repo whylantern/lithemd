@@ -3,6 +3,9 @@
 #include "render.h"
 #include "latex.h"
 #include "pdf.h"
+#include "ui/editor_pane.h"
+#include "platform/win32/file_atomic.h"
+#include "platform/win32/legacy_codec.h"
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
@@ -12,6 +15,9 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include <mmsystem.h>
+
+namespace core = lithemd::core;
+namespace platform = lithemd::platform;
 
 namespace {
 
@@ -136,6 +142,7 @@ struct DocView::Layout {
 
 // ================================================================ DocView
 DocView::~DocView() {
+    editor_.reset();
     if (panTimerResolution_) { timeEndPeriod(1); panTimerResolution_ = false; }
     if (hwnd_) KillTimer(hwnd_, 3);
     if (inkEdit_) DestroyWindow(inkEdit_);
@@ -157,7 +164,7 @@ void DocView::Register(HINSTANCE inst) {
 
 bool DocView::Create(HWND parent, int id) {
     parent_ = parent;
-    hwnd_ = CreateWindowExW(0, L"LitheMdDocView", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
+    hwnd_ = CreateWindowExW(0, L"LitheMdDocView", L"", WS_CHILD | WS_VSCROLL | WS_HSCROLL |
                             WS_CLIPCHILDREN | WS_TABSTOP, 0, 0, 100, 100, parent, (HMENU)(INT_PTR)id,
                             (HINSTANCE)GetWindowLongPtrW(parent, GWLP_HINSTANCE), this);
     return hwnd_ != nullptr;
@@ -211,6 +218,7 @@ void DocView::ApplyTheme(const std::wstring& theme) {
         DeleteObject(inkEditBrush_);
         inkEditBrush_ = nullptr;
     }
+    if (editor_) editor_->ApplyTheme(theme_);
     InvalidateAll();
 }
 
@@ -234,6 +242,7 @@ void DocView::SetFontScale(double scale) {
     double next = std::clamp(scale, Settings::MinFontScale, Settings::MaxFontScale);
     if (std::abs(next - fontScale_) < 0.001) return;
     fontScale_ = next;
+    if (editor_) editor_->SetFontScale(fontScale_);
     layoutDirty_ = true;
     UpdateScrollBars();
     InvalidateAll();
@@ -499,16 +508,182 @@ void DocView::SetError(const std::wstring& message, const std::wstring& path, co
 }
 
 bool DocView::CanSource() const {
-    return doc_ && doc_->sourceAllowed && !doc_->text.empty();
+    return doc_ && doc_->sourceAllowed && !doc_->text.empty() && !previewMode_ && !editor_;
 }
 
 bool DocView::CanOutline() const {
-    return doc_ && !sourceMode_ && !doc_->outline.empty() &&
+    return doc_ && !previewMode_ && !editor_ && !sourceMode_ && !doc_->outline.empty() &&
            (doc_->kind == DocKind::Markdown || doc_->kind == DocKind::Notebook ||
             doc_->kind == DocKind::Chat || doc_->kind == DocKind::Docx || doc_->kind == DocKind::Doc);
 }
 
+void DocView::SetPreviewMode(bool on) {
+    if (previewMode_ == on) return;
+    previewMode_ = on;
+    if (on) {
+        SetInkMode(false);
+        SetSource(false);
+    }
+    InvalidateAll();
+}
+
+bool DocView::CanEdit() const {
+    if (!doc_ || previewMode_ || editor_) return false;
+    if (doc_->kind != DocKind::Markdown && doc_->kind != DocKind::Text) return false;
+    if (doc_->path.empty() || !FileExists(doc_->path)) return false;
+    return core::EditSession::CheckEditable(
+               doc_->size, platform::IsFileWritable(doc_->path)) == core::EditBlockReason::None;
+}
+
+bool DocView::BeginEdit(std::wstring* error) {
+    if (error) error->clear();
+    if (editor_) return true;
+    if (!CanEdit()) {
+        if (error) *error = L"该文档不能编辑";
+        return false;
+    }
+    if (!settings_) {
+        if (error) *error = L"设置尚未初始化";
+        return false;
+    }
+    editSourceBefore_ = sourceMode_;
+    if (sourceMode_) SetSource(false);
+    SetInkMode(false);
+    SetSource(false);
+
+    auto pane = std::make_unique<lithemd::ui::EditorPane>(
+        settings_, doc_->path, PathDir(doc_->path), doc_->kind == DocKind::Markdown);
+    if (!pane->Create(hwnd_)) {
+        if (error) *error = L"无法创建编辑窗口";
+        return false;
+    }
+    pane->SetEvents({
+        [this] {
+            if (events_.editStateChanged) events_.editStateChanged();
+        },
+        [this] {
+            if (events_.editStateChanged) events_.editStateChanged();
+            if (events_.statusChanged) events_.statusChanged();
+        },
+        [this] {
+            if (events_.editSaveRequested) events_.editSaveRequested();
+        },
+        [this] {
+            if (events_.editToggleRequested) events_.editToggleRequested();
+        },
+        [this](int line, int column) {
+            if (events_.editCaretChanged) events_.editCaretChanged(line, column);
+        },
+    });
+
+    core::EditSession session;
+    session.Start(doc_->path, doc_->text, doc_->encodingId, doc_->bom, doc_->eol, doc_->size,
+                  platform::FileWriteTimeUtc(doc_->path));
+    pane->Start(session);
+    pane->ApplyTheme(theme_);
+    pane->SetFontScale(fontScale_);
+    pane->SetPreviewVisible(doc_->kind == DocKind::Markdown);
+
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    pane->SetBounds(0, 0, rc.right, rc.bottom);
+    editor_ = std::move(pane);
+    editScrollFraction_ = ScrollFraction();
+    FocusEdit();
+    if (events_.editStateChanged) events_.editStateChanged();
+    if (events_.statusChanged) events_.statusChanged();
+    InvalidateAll();
+    return true;
+}
+
+bool DocView::SaveEdit(std::wstring* error) {
+    if (error) error->clear();
+    if (!editor_ || !doc_) {
+        if (error) *error = L"当前没有编辑会话";
+        return false;
+    }
+    auto encoded = editor_->session().Encode(&platform::LegacyCodec());
+    if (!encoded.ok) {
+        if (error) *error = encoded.error.empty() ? L"编码失败" : encoded.error;
+        return false;
+    }
+    std::wstring writeError;
+    if (!platform::SaveFileAtomic(doc_->path, encoded.bytes, &writeError)) {
+        if (error) *error = writeError.empty() ? L"保存失败" : writeError;
+        return false;
+    }
+
+    doc_->text = editor_->session().text();
+    doc_->size = encoded.bytes.size();
+    doc_->lines = CountLines(doc_->text);
+    doc_->bom = editor_->session().bom();
+    doc_->eol = editor_->session().eol();
+    if (doc_->kind == DocKind::Markdown) {
+        doc_->blocks.clear();
+        doc_->outline.clear();
+        MarkdownContext ctx;
+        ctx.baseDir = PathDir(doc_->path);
+        AppendMarkdownToDocument(*doc_, doc_->text, ctx);
+        doc_->meta = std::to_wstring(doc_->blocks.size()) + L" 个块";
+    } else if (doc_->kind == DocKind::Text) {
+        // Text documents are rendered through the source layout; rebuild it so
+        // leaving edit mode does not show the pre-edit lines.
+        source_.built = false;
+        source_.lines.clear();
+        source_.rows.clear();
+        source_.rowLines.clear();
+        source_.wrapWidth = -1.0f;
+        if (sourceMode_) BuildSource();
+    }
+    uint64_t writeTime = platform::FileWriteTimeUtc(doc_->path);
+    editor_->MarkSaved(writeTime, encoded.bytes.size());
+    layoutDirty_ = true;
+    InvalidateAll();
+    if (events_.documentSaved) events_.documentSaved(writeTime);
+    if (events_.editStateChanged) events_.editStateChanged();
+    if (events_.statusChanged) events_.statusChanged();
+    return true;
+}
+
+void DocView::CancelEdit() {
+    if (!editor_) return;
+    float frac = editScrollFraction_;
+    editor_.reset();
+    if (editSourceBefore_ && CanSource() && !sourceMode_) SetSource(true);
+    editSourceBefore_ = false;
+    layoutDirty_ = true;
+    RestoreScrollFraction(frac);
+    InvalidateAll();
+    if (events_.editStateChanged) events_.editStateChanged();
+    if (events_.statusChanged) events_.statusChanged();
+}
+
+bool DocView::EditDirty() const {
+    return editor_ && editor_->dirty();
+}
+
+bool DocView::EditPreviewVisible() const {
+    return editor_ && editor_->PreviewVisible();
+}
+
+void DocView::FocusEdit() {
+    if (editor_) editor_->FocusEditor();
+}
+
+void DocView::SetEditPreviewVisible(bool visible) {
+    if (editor_) editor_->SetPreviewVisible(visible);
+}
+
+void DocView::ToggleEditPreview() {
+    if (editor_) editor_->TogglePreview();
+}
+
+void DocView::SetEditSplitRatio(float ratio) {
+    if (editor_) editor_->SetSplitRatio(ratio);
+}
+
 void DocView::SetSource(bool source) {
+    if (previewMode_ || editor_) return;
     if (!doc_ || !CanSource() || sourceMode_ == source) return;
     if (inkEdit_) InkCommitText();
     if (inkDrawing_ || inkFreehandActive_ || inkErasing_ || inkShapeDrawing_ ||
@@ -3563,9 +3738,16 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         layoutDirty_ = true;
         json_.built = false;
         source_.wrapWidth = -1.0f;
+        if (editor_) editor_->SetBounds(0, 0, LOWORD(lp), HIWORD(lp));
         UpdateScrollBars();
         InvalidateAll();
         return 0;
+    case WM_SETFOCUS:
+        if (editor_) {
+            editor_->FocusEditor();
+            return 0;
+        }
+        break;
     case WM_KILLFOCUS:
         if (middlePan_) EndMiddlePan();
         break;
