@@ -123,6 +123,7 @@ void EditorPane::CreatePreview() {
         return;
     }
     preview_->SetPreviewMode(true);
+    preview_->SetEmbedded(true);
     preview_->SetSettings(settings_);
     preview_->ApplyTheme(theme_);
     preview_->SetBackground(L"", 0, 0, 0);
@@ -186,25 +187,32 @@ void EditorPane::Layout() {
     int width = std::max(0L, rc.right);
     int height = std::max(0L, rc.bottom);
     float scale = Scale();
-    int thickness = std::max(3, (int)std::lround(4.0f * scale));
-    int minPane = (int)std::lround(220.0f * scale);
+    int margin = (int)std::lround(10.0f * scale);
+    int innerX = std::min(margin, width / 2);
+    int innerY = std::min(margin, height / 2);
+    int innerW = std::max(1, width - innerX * 2);
+    int innerH = std::max(1, height - innerY * 2);
+    int thickness = std::max(6, (int)std::lround(6.0f * scale));
+    dividerW_ = thickness;
+    int minPane = (int)std::lround(200.0f * scale);
     if (PreviewVisible() && markdown_ && preview_ && preview_->hwnd()) {
-        int maxLeft = std::max(minPane, width - minPane - thickness);
-        int left = (int)std::lround(width * splitRatio_);
+        int usable = std::max(1, innerW - thickness);
+        int maxLeft = std::max(minPane, usable - minPane);
+        int left = (int)std::lround(usable * splitRatio_);
         left = std::clamp(left, minPane, maxLeft);
-        dividerX_ = left;
-        MoveWindow(edit_, 0, 0, left, height, FALSE);
-        MoveWindow(preview_->hwnd(), left + thickness, 0,
-                   std::max(1, width - left - thickness), height, FALSE);
+        dividerX_ = innerX + left;
+        MoveWindow(edit_, innerX, innerY, left, innerH, FALSE);
+        MoveWindow(preview_->hwnd(), dividerX_ + thickness, innerY,
+                   std::max(1, innerW - left - thickness), innerH, FALSE);
         ShowWindow(preview_->hwnd(), SW_SHOW);
         if (divider_) {
-            SetWindowPos(divider_, HWND_TOP, left, 0, thickness, height,
+            SetWindowPos(divider_, HWND_TOP, dividerX_, innerY, thickness, innerH,
                          SWP_NOACTIVATE | SWP_SHOWWINDOW);
             InvalidateRect(divider_, nullptr, FALSE);
         }
     } else {
         dividerX_ = -1;
-        MoveWindow(edit_, 0, 0, width, height, FALSE);
+        MoveWindow(edit_, innerX, innerY, innerW, innerH, FALSE);
         if (preview_) ShowWindow(preview_->hwnd(), SW_HIDE);
         if (divider_) ShowWindow(divider_, SW_HIDE);
     }
@@ -284,13 +292,13 @@ void EditorPane::UpdateEditTheme() {
         DeleteObject(editBrush_);
         editBrush_ = nullptr;
     }
-    editBrush_ = CreateSolidBrush(ToColorRef(p.surfaceAlt));
+    editBrush_ = CreateSolidBrush(ToColorRef(p.paperBg));
     SetWindowTheme(edit_, p.dark ? L"DarkMode_Explorer" : nullptr, nullptr);
     InvalidateRect(edit_, nullptr, TRUE);
 }
 
 COLORREF EditorPane::EditBackground() const {
-    return ToColorRef(Palette::Get(theme_).surfaceAlt);
+    return ToColorRef(Palette::Get(theme_).paperBg);
 }
 
 COLORREF EditorPane::EditForeground() const {
@@ -330,8 +338,8 @@ void EditorPane::NotifyDirty() {
 
 bool EditorPane::DividerHit(int x, int) const {
     if (dividerX_ < 0) return false;
-    int tolerance = std::max(4, (int)std::lround(5.0 * Scale()));
-    return std::abs(x - dividerX_) <= tolerance;
+    int tolerance = std::max(4, (int)std::lround(6.0 * Scale()));
+    return x >= dividerX_ - tolerance && x <= dividerX_ + dividerW_ + tolerance;
 }
 
 LRESULT CALLBACK EditorPane::EditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
@@ -368,7 +376,7 @@ LRESULT CALLBACK EditorPane::DividerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             EditorPane* self = parent ? reinterpret_cast<EditorPane*>(
                                             GetWindowLongPtrW(parent, GWLP_USERDATA))
                                       : nullptr;
-            Color color = self ? Palette::Get(self->theme_).border : HexColor(L"#D8DEE4");
+            Color color = self ? Palette::Get(self->theme_).chromeBorder : HexColor(L"#D8DEE4");
             HBRUSH brush = CreateSolidBrush(ToColorRef(color));
             FillRect(dc, &rc, brush);
             DeleteObject(brush);
@@ -432,7 +440,7 @@ LRESULT EditorPane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             RECT rc{};
             GetClientRect(hwnd_, &rc);
             const Palette& p = Palette::Get(theme_);
-            HBRUSH bg = CreateSolidBrush(ToColorRef(p.bg));
+            HBRUSH bg = CreateSolidBrush(ToColorRef(p.canvasBg));
             FillRect(dc, &rc, bg);
             DeleteObject(bg);
             EndPaint(hwnd_, &ps);
@@ -473,14 +481,20 @@ LRESULT EditorPane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                 GetClientRect(hwnd_, &rc);
                 if (rc.right > 0) {
                     float scale = Scale();
-                    int thickness = std::max(3, (int)std::lround(4.0f * scale));
-                    int minPane = (int)std::lround(220.0f * scale);
-                    int maxLeft = std::max(minPane, (int)rc.right - minPane - thickness);
-                    int left = std::clamp((int)GET_X_LPARAM(lp), minPane, maxLeft);
+                    int margin = (int)std::lround(10.0f * scale);
+                    int innerX = std::min(margin, (int)rc.right / 2);
+                    int innerY = std::min(margin, (int)rc.bottom / 2);
+                    int innerW = std::max(1, (int)rc.right - innerX * 2);
+                    int innerH = std::max(1, (int)rc.bottom - innerY * 2);
+                    int thickness = dividerW_;
+                    int usable = std::max(1, innerW - thickness);
+                    int minPane = (int)std::lround(200.0f * scale);
+                    int maxLeft = std::max(minPane, usable - minPane);
+                    int left = std::clamp((int)GET_X_LPARAM(lp) - innerX, minPane, maxLeft);
                     dragLeft_ = left;
-                    dividerX_ = left;
+                    dividerX_ = innerX + left;
                     if (divider_) {
-                        SetWindowPos(divider_, HWND_TOP, left, 0, thickness, rc.bottom,
+                        SetWindowPos(divider_, HWND_TOP, dividerX_, innerY, thickness, innerH,
                                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
                         InvalidateRect(divider_, nullptr, FALSE);
                     }
@@ -494,8 +508,13 @@ LRESULT EditorPane::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                 ReleaseCapture();
                 RECT rc{};
                 GetClientRect(hwnd_, &rc);
+                float scale = Scale();
+                int margin = (int)std::lround(10.0f * scale);
+                int innerX = std::min(margin, (int)rc.right / 2);
+                int innerW = std::max(1, (int)rc.right - innerX * 2);
+                int usable = std::max(1, innerW - dividerW_);
                 if (rc.right > 0)
-                    SetSplitRatio((float)dragLeft_ / (float)rc.right);
+                    SetSplitRatio((float)dragLeft_ / (float)usable);
                 return 0;
             }
             break;

@@ -116,9 +116,10 @@ enum : int {
     CMD_FULLSCREEN_INK
 };
 
-constexpr int kHeaderH = 58;
-constexpr int kTabH = 34;
-constexpr int kStatusH = 30;
+constexpr int kTabStripH = 38;   // Edge-like top tab strip
+constexpr int kToolbarH = 48;    // Reader toolbar below the tab strip
+constexpr int kChromeH = kTabStripH + kToolbarH;
+constexpr int kStatusH = 28;
 constexpr int kOutlineW = 256;
 constexpr UINT kFileChangedMsg = WM_APP + 31;
 
@@ -2715,7 +2716,7 @@ private:
         case WM_MOUSEMOVE: {
             float scale = GetDpiForWindow(hwnd_) / 96.0f;
             float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale;
-            if (y >= kHeaderH && y < kHeaderH + kTabH) {
+            if (y >= 0 && y < (float)kTabStripH) {
                 int hover = -2;
                 bool close = false;
                 for (auto& h : tabHits_) {
@@ -2762,7 +2763,7 @@ private:
                 RECT rc{};
                 GetClientRect(hwnd_, &rc);
                 float h = rc.bottom / scale;
-                float bodyY = (float)kHeaderH + kTabH;
+                float bodyY = (float)kChromeH;
                 float bh = std::max(0.0f, h - kStatusH - bodyY);
                 if (y >= bodyY && y < h - kStatusH) {
                     if (y > bodyY + bh - 60) {
@@ -2777,7 +2778,7 @@ private:
                     return 0;
                 }
             }
-            if (y >= kHeaderH && y < kHeaderH + kTabH) {
+            if (y >= 0 && y < (float)kTabStripH) {
                 for (auto& h : tabHits_) {
                     if (h.closeRect.Contains(x, y)) {
                         if (!h.home) CloseTab(h.index);
@@ -2801,7 +2802,7 @@ private:
         case WM_MBUTTONDOWN: {
             float scale = GetDpiForWindow(hwnd_) / 96.0f;
             float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale;
-            if (y >= kHeaderH && y < kHeaderH + kTabH) {
+            if (y >= 0 && y < (float)kTabStripH) {
                 for (auto& h : tabHits_) {
                     if (h.rect.Contains(x, y)) {
                         if (!h.home) CloseTab(h.index);
@@ -2828,7 +2829,7 @@ private:
             ScreenToClient(hwnd_, &pt);
             float scale = GetDpiForWindow(hwnd_) / 96.0f;
             float y = pt.y / scale;
-            if (y >= kHeaderH && y < kHeaderH + kTabH) {
+            if (y >= 0 && y < (float)kTabStripH) {
                 scrollTabs(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? -90.0f : 90.0f);
                 return 0;
             }
@@ -3485,10 +3486,10 @@ private:
         RECT rc{};
         GetClientRect(hwnd_, &rc);
         float scale = GetDpiForWindow(hwnd_) / 96.0f;
-        int header = (int)std::lround(kHeaderH * scale);
-        int tab = (int)std::lround(kTabH * scale);
+        int tabStrip = (int)std::lround(kTabStripH * scale);
+        int toolbar = (int)std::lround(kToolbarH * scale);
         int status = (int)std::lround(kStatusH * scale);
-        int bodyY = header + tab;
+        int bodyY = tabStrip + toolbar;
         int bodyH = std::max(0, (int)rc.bottom - bodyY - status);
         int bodyW = std::max(0, (int)rc.right);
         DocView* active = ActiveView();
@@ -3696,7 +3697,7 @@ private:
         }
         lithemd::ui::SetUiTarget(
             L"main.tabs",
-            rectDips(0, (float)kHeaderH, client.right / scale, (float)kTabH));
+            rectDips(0, 0, client.right / scale, (float)kTabStripH));
         if (DocView* view = ActiveView(); view && view->hwnd()) {
             RECT vr{};
             GetWindowRect(view->hwnd(), &vr);
@@ -3840,6 +3841,7 @@ private:
         settings_.Save();
         ForEachView([this](DocView* v) { v->ApplyTheme(settings_.theme); });
         outline_.ApplyTheme(settings_.theme);
+        workspace_.ApplyTheme(settings_.theme);
         SetDarkTitle(hwnd_, settings_.dark);
         if (settingsWin_) settingsWin_->ApplyTheme();
         InvalidateChrome();
@@ -4382,32 +4384,36 @@ private:
 
     void BuildButtons(float widthDip) {
         buttons_.clear();
-        float y = 9, h = 40;
-        auto add = [&](int cmd, float w, std::wstring text, std::wstring glyph = L"",
-                       bool iconTop = false, bool active = false, bool enabled = true) {
+        zoomGroupRect_ = DRect{};
+        docPillRect_ = DRect{};
+        float h = 38.0f;
+        float y = (float)kTabStripH + (kToolbarH - h) * 0.5f;
+        float lx = 12.0f;
+        auto addLeft = [&](int cmd, float w, std::wstring text, std::wstring glyph = L"",
+                           bool active = false, bool enabled = true, bool dropdown = false) {
             HeaderBtn b;
             b.cmd = cmd;
-            b.rect = { 0, y, w, h };
+            b.rect = { lx, y, w, h };
             b.text = std::move(text);
             b.glyph = std::move(glyph);
-            b.iconTop = iconTop;
             b.active = active;
             b.enabled = enabled;
+            b.dropdown = dropdown;
             buttons_.push_back(std::move(b));
+            lx += w + 6.0f;
         };
-        add(CMD_OPEN_MENU, 78, L"打开", L"\uE838", false, false, true);
-        buttons_.back().dropdown = true;
-        add(CMD_RELOAD, 46, L"刷新", L"\uE72C", true, false, active_ >= 0 && !ActivePath().empty());
+        addLeft(CMD_OPEN_MENU, 86, L"打开", L"\uE838", false, true, true);
+        addLeft(CMD_RELOAD, 70, L"刷新", L"\uE72C", false, active_ >= 0 && !ActivePath().empty());
+        toolbarLeftEnd_ = lx - 6.0f;
+
         std::vector<HeaderBtn> right;
         auto addRight = [&](int cmd, float w, std::wstring text, std::wstring glyph = L"",
-                            bool iconTop = false, bool active = false, bool enabled = true,
-                            int priority = 50) {
+                            bool active = false, bool enabled = true, int priority = 50) {
             HeaderBtn b;
             b.cmd = cmd;
             b.rect = { 0, y, w, h };
             b.text = std::move(text);
             b.glyph = std::move(glyph);
-            b.iconTop = iconTop;
             b.active = active;
             b.enabled = enabled;
             b.priority = priority;
@@ -4417,47 +4423,46 @@ private:
         Document* doc = view ? view->Doc() : nullptr;
         bool json = doc && doc->kind == DocKind::Json && !view->IsSource();
         if (json) {
-            addRight(CMD_JSON_COLLAPSE, 48, L"折叠", L"", false, false, true, 85);
-            addRight(CMD_JSON_EXPAND, 48, L"展开", L"", false, false, true, 84);
+            addRight(CMD_JSON_COLLAPSE, 50, L"折叠", L"", false, true, 85);
+            addRight(CMD_JSON_EXPAND, 50, L"展开", L"", false, true, 84);
         }
         bool editing = view && view->IsEditing();
         if (view && view->CanSource() && doc && doc->kind != DocKind::Text && !editing) {
-            addRight(CMD_SOURCE, 46, L"源码", L"", false, view->IsSource(), true, 55);
-            addRight(CMD_PREVIEW, 46, L"预览", L"", false, !view->IsSource(), true, 55);
+            addRight(CMD_SOURCE, 56, L"源码", L"", view->IsSource(), true, 40);
+            addRight(CMD_PREVIEW, 56, L"预览", L"", !view->IsSource(), true, 40);
         }
         if (editing && doc && doc->kind == DocKind::Markdown) {
-            addRight(CMD_EDIT_PREVIEW, 54, view->EditPreviewVisible() ? L"仅编辑" : L"分屏",
-                     L"", false, view->EditPreviewVisible(), true, 46);
+            addRight(CMD_EDIT_PREVIEW, 64, view->EditPreviewVisible() ? L"仅编辑" : L"分屏",
+                     L"", view->EditPreviewVisible(), true, 35);
         }
         if (view && (view->CanEdit() || view->IsEditing())) {
-            addRight(CMD_EDIT, 50, view->IsEditing() ? L"完成" : L"编辑", L"", false,
-                     view->IsEditing(), true, 45);
+            addRight(CMD_EDIT, 58, view->IsEditing() ? L"完成" : L"编辑", L"", view->IsEditing(),
+                     true, 25);
         }
-        addRight(CMD_ZOOM_OUT, 30, L"A−", L"", false, false, true, 90);
-        addRight(CMD_ZOOM_RESET, 42, std::to_wstring((int)std::lround(settings_.zoom * 100)) + L"%",
-                 L"", false, false, true, 90);
-        addRight(CMD_ZOOM_IN, 30, L"A+", L"", false, false, true, 90);
+        addRight(CMD_ZOOM_OUT, 36, L"\u2212", L"", false, true, 20);
+        addRight(CMD_ZOOM_RESET, 54, std::to_wstring((int)std::lround(settings_.zoom * 100)) + L"%",
+                 L"", false, true, 20);
+        addRight(CMD_ZOOM_IN, 36, L"+", L"", false, true, 20);
         bool canInk = active_ < 0 || (view && (view->CanAnnotate() || !view->Doc()));
-        addRight(CMD_INK, 46, L"画笔", L"\uE70F", true, canInk && view && view->InkMode(), canInk, 50);
-        addRight(CMD_TOC, 46, L"大纲", L"\uE8FD", true, outlineWanted_,
+        addRight(CMD_INK, 70, L"画笔", L"\uE70F", canInk && view && view->InkMode(), canInk, 70);
+        addRight(CMD_TOC, 70, L"大纲", L"\uE8FD", outlineWanted_,
                  active_ >= 0 && view && view->CanOutline(), 80);
-        addRight(CMD_SAVE_NOTES, 50, L"保存", L"\uE74E", true, false,
+        addRight(CMD_SAVE_NOTES, 70, L"保存", L"\uE74E", false,
                  view && ((view->IsEditing() && view->EditDirty()) ||
                           (view->CanSaveNotes() && view->HasUnsavedNotes())),
-                 20);
-        addRight(CMD_EXPORT, 50, L"导出", L"", false, false,
-                 active_ >= 0 && view && view->Doc(), 25);
-        addRight(CMD_THEME, 46, settings_.dark ? L"浅色" : L"深色",
-                 settings_.dark ? L"\uE706" : L"\uE708", true, false, true, 40);
-        addRight(CMD_SETTINGS, 46, L"设置", L"\uE713", true, false, true, 10);
+                 15);
+        addRight(CMD_EXPORT, 62, L"导出", L"", false, active_ >= 0 && view && view->Doc(), 60);
+        addRight(CMD_THEME, 78, settings_.dark ? L"浅色" : L"深色",
+                 settings_.dark ? L"\uE706" : L"\uE708", false, true, 55);
+        addRight(CMD_SETTINGS, 70, L"设置", L"\uE713", false, true, 10);
 
-        // Keep the title readable and avoid overlapping controls on narrow
-        // windows. Lower-priority buttons disappear first; save/settings stay.
-        float minTitle = 100.0f;
-        float available = std::max(0.0f, widthDip - 14.0f - 252.0f - minTitle);
+        // Keep the title pill readable on narrow windows; lower-priority actions
+        // collapse first. Zoom, mode, save and settings stay visible.
+        float minPill = 120.0f;
+        float available = std::max(0.0f, widthDip - 14.0f - toolbarLeftEnd_ - 12.0f - minPill);
         auto totalWidth = [&]() {
             float total = 0;
-            for (auto& b : right) total += b.rect.w + 4;
+            for (auto& b : right) total += b.rect.w + 4.0f;
             return total;
         };
         while (!right.empty() && totalWidth() > available) {
@@ -4465,7 +4470,8 @@ private:
             int worstPriority = -1;
             for (int i = 0; i < (int)right.size(); i++) {
                 if (right[(size_t)i].cmd == CMD_SAVE_NOTES ||
-                    right[(size_t)i].cmd == CMD_SETTINGS) continue;
+                    right[(size_t)i].cmd == CMD_SETTINGS)
+                    continue;
                 if (right[(size_t)i].priority > worstPriority) {
                     worstPriority = right[(size_t)i].priority;
                     drop = i;
@@ -4475,47 +4481,59 @@ private:
             right.erase(right.begin() + drop);
         }
 
-        float rx = widthDip - 14;
+        float rx = widthDip - 14.0f;
         for (auto it = right.rbegin(); it != right.rend(); ++it) {
             rx -= it->rect.w;
             it->rect.x = rx;
-            rx -= 4;
+            rx -= 4.0f;
         }
+        toolbarRightStart_ = rx;
+        // Zoom group sits on a subtle field surface like Edge's PDF zoom cluster.
+        float zx0 = 1e9f, zx1 = -1e9f;
+        for (auto& b : right) {
+            if (b.cmd == CMD_ZOOM_OUT || b.cmd == CMD_ZOOM_RESET || b.cmd == CMD_ZOOM_IN) {
+                zx0 = std::min(zx0, b.rect.x);
+                zx1 = std::max(zx1, b.rect.x + b.rect.w);
+            }
+        }
+        if (zx1 > zx0) zoomGroupRect_ = { zx0 - 3.0f, y, zx1 - zx0 + 6.0f, h };
         for (auto& b : right) buttons_.push_back(b);
-        for (auto& b : buttons_) {
-            if (b.cmd == CMD_OPEN_MENU) b.rect.x = 118;
-            else if (b.cmd == CMD_RELOAD) b.rect.x = 200;
-        }
+
+        // Centered document pill between the left and right toolbar groups.
+        float pillX = toolbarLeftEnd_ + 12.0f;
+        float pillW = toolbarRightStart_ - pillX - 12.0f;
+        if (pillW >= 120.0f)
+            docPillRect_ = { pillX, (float)kTabStripH + 7.0f, pillW, kToolbarH - 14.0f };
     }
 
     void DrawButton(Canvas& c, const HeaderBtn& b) {
         auto& p = c.palette();
         bool hover = hoverCmd_ == b.cmd && b.enabled;
-        if (b.active) c.FillRound(b.rect.x, b.rect.y, b.rect.w, b.rect.h, 6, p.accentSoft);
-        else if (hover) c.FillRound(b.rect.x, b.rect.y, b.rect.w, b.rect.h, 6, p.hover);
-        Color fg = !b.enabled ? p.muted : (b.active ? p.accent : p.fg);
-        Color sub = p.muted;
-        if (!b.enabled) {
-            fg.a = 0.45f;
-            sub.a = 0.45f;
+        bool zoomBtn = b.cmd == CMD_ZOOM_OUT || b.cmd == CMD_ZOOM_RESET || b.cmd == CMD_ZOOM_IN;
+        if (b.active) {
+            c.FillRound(b.rect.x, b.rect.y, b.rect.w, b.rect.h, 7, p.accentSoft);
+        } else if (hover) {
+            c.FillRound(b.rect.x, b.rect.y, b.rect.w, b.rect.h, 7, p.chromeHover);
         }
-        if (b.iconTop) {
-            c.DrawIcon(b.glyph, b.rect.x, b.rect.y + 3, b.rect.w, 22, 15, fg);
-            c.DrawText(b.text, b.rect.x, b.rect.y + 23, b.rect.w, 14, 9.0f, sub, false, false,
-                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
-        } else if (!b.glyph.empty()) {
-            c.DrawIcon(b.glyph, b.rect.x + 7, b.rect.y, 24, b.rect.h, 15, fg);
-            c.DrawText(b.text, b.rect.x + 31, b.rect.y, b.rect.w - 34, b.rect.h, 12.5f, fg, false, false,
+        Color fg = !b.enabled ? p.muted : (b.active ? p.accent : p.fg);
+        if (!b.enabled) fg.a = 0.42f;
+        if (!b.glyph.empty()) {
+            c.DrawIcon(b.glyph, b.rect.x + 11, b.rect.y, 18, b.rect.h, 15, fg);
+            float tx = b.rect.x + 33;
+            float tw = b.rect.w - 36;
+            if (b.dropdown) tw -= 12;
+            c.DrawText(b.text, tx, b.rect.y, tw, b.rect.h, 12.5f, fg, b.active, false,
                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         } else {
-            c.DrawText(b.text, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 12.0f, fg, b.active, false,
-                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            c.DrawText(b.text, b.rect.x, b.rect.y, b.rect.w, b.rect.h, zoomBtn ? 13.5f : 12.5f,
+                       fg, b.active, false, DWRITE_TEXT_ALIGNMENT_CENTER,
+                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         }
         if (b.dropdown) {
-            float aw = 12.0f;
-            float ax = b.rect.x + b.rect.w - aw - 3;
-            float ay = b.iconTop ? b.rect.y + b.rect.h - 15 : b.rect.y + (b.rect.h - aw) / 2;
-            c.DrawIcon(L"\uE70D", ax, ay, aw, aw, b.iconTop ? 7.0f : 8.0f, sub);
+            float aw = 10.0f;
+            float ax = b.rect.x + b.rect.w - aw - 11;
+            float ay = b.rect.y + (b.rect.h - aw) * 0.5f;
+            c.DrawIcon(L"\uE70D", ax, ay, aw, aw, 7.5f, fg);
         }
     }
 
@@ -4553,9 +4571,12 @@ private:
 
     void DrawTabs(Canvas& c, float viewW) {
         auto& p = c.palette();
-        float y = (float)kHeaderH;
-        c.FillRect(0, y, viewW, kTabH, p.surface);
-        c.FillRect(0, y + kTabH - 1, viewW, 1, p.border);
+        c.FillRect(0, 0, viewW, kTabStripH, p.chromeBg);
+
+        // Small brand mark at the far left keeps the tab strip anchored like a browser.
+        c.FillRound(12, 7, 24, 24, 6, p.accent);
+        c.DrawText(L"md", 12, 7, 24, 24, 10.5f, HexColor(L"#FFFFFF"), true, false,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         struct TabDesc {
             int index = -1;
@@ -4572,9 +4593,9 @@ private:
             d.home = home;
             d.active = active;
             d.title = std::move(title);
-            d.width = home ? 78.0f
-                           : Clampf(c.MeasureText(d.title, 12.0f, false, false, 400, false) + 44.0f,
-                                    108.0f, 210.0f);
+            d.width = home ? 88.0f
+                           : Clampf(c.MeasureText(d.title, 12.5f, false, false, 400, false) + 58.0f,
+                                    136.0f, 236.0f);
             desc.push_back(std::move(d));
         };
         add(-1, true, active_ < 0, L"主页");
@@ -4582,38 +4603,40 @@ private:
             add((int)i, false, active_ == (int)i, TabTitle(tabs_[i]));
 
         float total = 0;
-        for (auto& d : desc) total += d.width + 4.0f;
+        for (auto& d : desc) total += d.width + 2.0f;
         tabTotal_ = total;
-        float maxScroll = std::max(0.0f, tabTotal_ - (viewW - 16.0f));
+        float maxScroll = std::max(0.0f, tabTotal_ - (viewW - 56.0f));
         tabScroll_ = Clampf(tabScroll_, 0.0f, maxScroll);
 
         tabHits_.clear();
-        float x = 8.0f - tabScroll_;
-        DRect activeTabRect{};
-        bool hasActiveTab = false;
+        float x = 44.0f - tabScroll_;
         for (auto& d : desc) {
-            DRect r{ x, y + 4, d.width, kTabH - 8 };
-            if (r.x + r.w > 0 && r.x < viewW) {
+            DRect r{ x, 4, d.width, kTabStripH - 5.0f };
+            if (r.x + r.w > 40 && r.x < viewW) {
                 bool hover = hoverTab_ == d.index;
                 if (d.active) {
-                    c.FillRound(r.x, r.y, r.w, r.h, 5, p.bg);
-                    c.StrokeRound(r.x, r.y, r.w, r.h, 5, p.border);
-                    activeTabRect = r;
-                    hasActiveTab = true;
+                    c.FillRound(r.x, r.y, r.w, r.h, 8, p.paperBg);
+                    c.StrokeRound(r.x, r.y, r.w, r.h, 8, p.chromeBorder);
                 } else if (hover) {
-                    c.FillRound(r.x, r.y, r.w, r.h, 5, p.hover);
+                    c.FillRound(r.x, r.y, r.w, r.h, 8, p.chromeHover);
                 }
-                float textW = r.w - (d.home ? 22.0f : 30.0f);
-                c.DrawText(FitText(c, d.title, 12.0f, d.active, textW), r.x + 10, r.y, textW,
-                           r.h, 12.0f, d.active ? p.fg : p.muted, d.active, false,
+                float leftPad = d.home ? 34.0f : 14.0f;
+                float rightReserve = d.home ? 12.0f : 36.0f;
+                if (d.home) {
+                    c.DrawIcon(L"\uE80F", r.x + 11, r.y, 18, r.h, 13,
+                               d.active ? p.fg : p.muted);
+                }
+                float textW = std::max(20.0f, r.w - leftPad - rightReserve);
+                c.DrawText(FitText(c, d.title, 12.5f, d.active, textW), r.x + leftPad, r.y, textW,
+                           r.h, 12.5f, d.active ? p.fg : p.muted, d.active, false,
                            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                            false);
                 DRect closeR{};
                 if (!d.home) {
-                    closeR = { r.x + r.w - 24, r.y + (r.h - 20) / 2, 20, 20 };
+                    closeR = { r.x + r.w - 31, r.y + (r.h - 26) / 2, 26, 26 };
                     bool ch = hoverTab_ == d.index && hoverTabClose_;
-                    if (ch) c.FillRound(closeR.x, closeR.y, closeR.w, closeR.h, 4, p.hover);
-                    c.DrawText(L"×", closeR.x, closeR.y - 1, closeR.w, closeR.h, 14.0f,
+                    if (ch) c.FillRound(closeR.x, closeR.y, closeR.w, closeR.h, 6, p.chromeHover);
+                    c.DrawText(L"×", closeR.x, closeR.y - 1, closeR.w, closeR.h, 15.0f,
                                ch ? p.fg : p.muted, false, false,
                                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                                false);
@@ -4625,13 +4648,9 @@ private:
                 hit.closeRect = closeR;
                 tabHits_.push_back(hit);
             }
-            x += d.width + 4.0f;
+            x += d.width + 2.0f;
         }
-        if (hasActiveTab) SetTabIndicatorTarget(activeTabRect.x, activeTabRect.w);
-        if (tabIndicatorReady_) {
-            float lineW = std::max(6.0f, tabIndicatorW_ - 16.0f);
-            c.FillRound(tabIndicatorX_ + 8, y + kTabH - 3.5f, lineW, 2.5f, 1.25f, p.accent);
-        }
+        // No underline indicator: the elevated active tab card is the Edge-style cue.
     }
 
     void SetTabIndicatorTarget(float x, float width) {
@@ -4676,9 +4695,8 @@ private:
         }
         RECT rc{};
         GetClientRect(hwnd_, &rc);
-        RECT strip{0, (LONG)std::lround(kHeaderH * lithemd::ui::anim::ScaleForWindow(hwnd_)),
-                   rc.right,
-                   (LONG)std::lround((kHeaderH + kTabH) * lithemd::ui::anim::ScaleForWindow(hwnd_))};
+        RECT strip{0, 0, rc.right,
+                   (LONG)std::lround(kChromeH * lithemd::ui::anim::ScaleForWindow(hwnd_))};
         InvalidateRect(hwnd_, &strip, FALSE);
     }
 
@@ -4695,7 +4713,7 @@ private:
             return;
         auto& p = c.palette();
         float h = c.heightDip();
-        float y = (float)kHeaderH + kTabH;
+        float y = (float)kChromeH;
         float bh = std::max(0.0f, h - kStatusH - y);
         c.FillRect(0, y, 48, bh, p.surface);
         c.FillRect(47, y, 1, bh, p.border);
@@ -4719,53 +4737,73 @@ private:
             c.End();
             return;
         }
-        c.FillRect(0, 0, w, kHeaderH, p.bg);
-        c.FillRect(0, kHeaderH - 1, w, 1, p.border);
-        c.FillRound(14, 14, 28, 28, 7, p.accent);
-        c.DrawText(L"md", 14, 14, 28, 28, 12, HexColor(L"#FFFFFF"), true, false,
-                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        c.DrawText(L"LitheMD", 50, 15, 70, 24, 15, p.fg, true);
+        // Edge-style light chrome: a quiet tab strip on top, a single toolbar
+        // row beneath it, a hairline separator, then the reading canvas.
+        c.FillRect(0, 0, w, kChromeH, p.chromeBg);
+        DrawTabs(c, w);
+        c.FillRect(0, kTabStripH, w, kToolbarH, p.chromeBg);
+        c.FillRect(0, kChromeH - 1, w, 1, p.chromeBorder);
+
         BuildButtons(w);
-        float rightMin = w;
-        for (auto& b : buttons_) if (b.rect.x > 250) rightMin = std::min(rightMin, b.rect.x);
-        float titleX = 252;
-        float titleW = std::max(0.0f, rightMin - titleX - 14);
-        if (titleW > 80) {
-            std::wstring title = L"LitheMD";
-            std::wstring sub = L"轻量本地文档阅读器";
+
+        if (docPillRect_.w >= 120.0f) {
+            float px = docPillRect_.x, py = docPillRect_.y;
+            float pw = docPillRect_.w, ph = docPillRect_.h;
+            c.FillRound(px, py, pw, ph, 8, p.paperBg);
+            c.StrokeRound(px, py, pw, ph, 8, p.chromeBorder);
             DocView* view = ActiveView();
             Document* doc = view ? view->Doc() : nullptr;
+            std::wstring title = L"LitheMD";
+            std::wstring sub = L"轻量本地文档阅读器";
             if (active_ >= 0) {
                 title = ActiveTitle();
                 sub = doc ? (DocKindName(doc->kind) + L"  ·  " + FormatBytes(doc->size)) : L"打开失败";
                 if (doc && view->IsSource()) sub += L"  ·  源码";
             }
-            DWRITE_TEXT_ALIGNMENT ta = titleW >= 360 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING;
-            float tx = titleX + (ta == DWRITE_TEXT_ALIGNMENT_LEADING ? 8 : 0);
-            float tw = titleW - (ta == DWRITE_TEXT_ALIGNMENT_LEADING ? 8 : 0);
-            float ty = titleW < 260 ? 20 : 10;
-            c.DrawText(FitText(c, title, 14, true, tw), tx, ty, tw, 24, 14, p.fg, true, false,
-                       ta, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
-            if (titleW >= 300)
-                c.DrawText(FitText(c, sub, 10.5f, false, tw), tx, ty + 21, tw, 17, 10.5f, p.muted, false, false,
-                           ta, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+            c.DrawIcon(L"\uE8A5", px + 12, py, 18, ph, 13, p.muted);
+            float textX = px + 38;
+            float avail = std::max(20.0f, pw - 52.0f);
+            float titleW = c.MeasureText(title, 13.0f, true, false, 100000.0f, false);
+            float subW = c.MeasureText(sub, 11.0f, false, false, 100000.0f, false);
+            if (avail >= titleW + subW + 18.0f) {
+                c.DrawText(title, textX, py, titleW + 2, ph, 13.0f, p.fg, true, false,
+                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                c.DrawText(L"·", textX + titleW + 6, py, 10, ph, 12.0f, p.muted, false, false,
+                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                c.DrawText(FitText(c, sub, 11.0f, false, avail - titleW - 24.0f),
+                           textX + titleW + 20, py, avail - titleW - 20, ph, 11.0f, p.muted,
+                           false, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            } else {
+                c.DrawText(FitText(c, title, 13.0f, true, avail), textX, py, avail, ph, 13.0f,
+                           p.fg, true, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            }
+        }
+
+        if (zoomGroupRect_.w > 0) {
+            c.FillRound(zoomGroupRect_.x, zoomGroupRect_.y, zoomGroupRect_.w,
+                        zoomGroupRect_.h, 8, p.paperBg);
+            c.StrokeRound(zoomGroupRect_.x, zoomGroupRect_.y, zoomGroupRect_.w,
+                          zoomGroupRect_.h, 8, p.chromeBorder);
         }
         for (auto& b : buttons_) DrawButton(c, b);
-        DrawTabs(c, w);
         DrawWorkspaceRail(c);
 
         float statusY = h - kStatusH;
-        c.FillRect(0, statusY, w, kStatusH, p.bg);
-        c.FillRect(0, statusY, w, 1, p.border);
+        c.FillRect(0, statusY, w, kStatusH, p.chromeBg);
+        c.FillRect(0, statusY, w, 1, p.chromeBorder);
         std::wstring right = StatusRightString();
         float rightW = c.MeasureText(right, 11.0f, false, false, 100000.0f, false);
         float avail = std::max(40.0f, w - rightW - 60);
         std::wstring left = StatusLeftString();
-        c.DrawText(FitText(c, left, 11.0f, false, avail), 16, statusY + 1, avail, kStatusH - 2, 11.0f, p.muted, false, false,
-                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        c.DrawText(FitText(c, left, 11.0f, false, avail), 16, statusY + 1, avail, kStatusH - 2, 11.0f,
+                   p.muted, false, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         if (rightW < w - 100)
-            c.DrawText(right, w - rightW - 16, statusY + 1, rightW + 2, kStatusH - 2, 11.0f, p.muted, false, false,
-                       DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            c.DrawText(right, w - rightW - 16, statusY + 1, rightW + 2, kStatusH - 2, 11.0f,
+                       p.muted, false, false, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         if (!toastText_.empty()) {
             float tw = std::min(w - 48.0f,
                                 c.MeasureText(toastText_, lithemd::ui::tokens::FontBodySm, false,
@@ -4774,9 +4812,9 @@ private:
             tw = std::max(tw, 120.0f);
             float tx = (w - tw) * 0.5f;
             float ty = statusY - 44.0f;
-            c.FillRound(tx, ty, tw, 32.0f, lithemd::ui::tokens::RadiusCard, p.surface);
-            c.StrokeRound(tx, ty, tw, 32.0f, lithemd::ui::tokens::RadiusCard, p.border);
-            c.DrawText(toastText_, tx + 16, ty, tw - 32, 32, lithemd::ui::tokens::FontBodySm,
+            c.FillRound(tx, ty, tw, 34.0f, lithemd::ui::tokens::RadiusCard, p.paperBg);
+            c.StrokeRound(tx, ty, tw, 34.0f, lithemd::ui::tokens::RadiusCard, p.chromeBorder);
+            c.DrawText(toastText_, tx + 16, ty, tw - 32, 34, lithemd::ui::tokens::FontBodySm,
                        p.fg, false, false, DWRITE_TEXT_ALIGNMENT_CENTER,
                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         }
@@ -4785,7 +4823,11 @@ private:
     }
 
     void scrollTabs(float delta) {
-        float maxScroll = std::max(0.0f, tabTotal_ - 200.0f);
+        RECT rc{};
+        GetClientRect(hwnd_, &rc);
+        float scale = GetDpiForWindow(hwnd_) / 96.0f;
+        float viewW = scale > 0 ? rc.right / scale : 0.0f;
+        float maxScroll = std::max(0.0f, tabTotal_ - std::max(200.0f, viewW - 56.0f));
         float before = tabScroll_;
         tabScroll_ = Clampf(tabScroll_ + delta, 0, maxScroll);
         if (tabScroll_ != before) InvalidateChrome();
@@ -4827,6 +4869,10 @@ private:
     HWND tutorialHiddenSettings_ = nullptr;
     std::unique_ptr<FullscreenInkOverlay> overlay_;
     std::vector<HeaderBtn> buttons_;
+    float toolbarLeftEnd_ = 0;
+    float toolbarRightStart_ = 0;
+    DRect docPillRect_{};
+    DRect zoomGroupRect_{};
     std::vector<TabHit> tabHits_;
     HWND tooltip_ = nullptr;
     std::vector<ActiveShortcut> shortcuts_;

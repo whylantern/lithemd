@@ -104,6 +104,9 @@ public:
     void SetRecent(const std::vector<std::wstring>& recent);
     void SetWorkspaceHistory(const std::vector<std::wstring>& history);
     void SetBackground(const std::wstring& path, int opacity, int fit, int anchor);
+    // Embedded preview panes already sit inside a padded canvas card; skip
+    // the outer page gutter so the paper aligns with the sibling editor card.
+    void SetEmbedded(bool embedded);
 
     void SetDocument(std::unique_ptr<Document> doc, bool preserveScroll = false,
                      bool preserveInk = false);
@@ -227,6 +230,17 @@ private:
     float lastWidth_ = 0;
     float lastContentHeight_ = 0;
     float pendingScrollFrac_ = -1;
+    // Edge-style reading paper card (Markdown/Text document mode).
+    bool embedded_ = false;
+    bool paperVisible_ = false;
+    float paperX_ = 0;
+    float paperW_ = 0;
+    float paperH_ = 0;
+    // Touch / precision touchpad gesture state (WM_GESTURE).
+    bool gesturePanning_ = false;
+    POINT gestureLast_{};
+    ULONGLONG gestureZoomStart_ = 0;
+    double gestureZoomBase_ = 1.0;
     float heightDip() const;
 
     int hoverCellRow_ = -1;

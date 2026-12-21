@@ -1364,6 +1364,13 @@ static Palette MakeLight() {
     p.jsonNumber = HexColor(L"#0550AE");
     p.jsonBool = HexColor(L"#CF222E");
     p.jsonNull = HexColor(L"#6E7781");
+    p.chromeBg = HexColor(L"#F3F3F3");
+    p.chromeHover = HexColor(L"#E5E5E5");
+    p.chromeBorder = HexColor(L"#DCDCDC");
+    p.canvasBg = HexColor(L"#F3F3F3");
+    p.paperBg = HexColor(L"#FFFFFF");
+    p.paperBorder = HexColor(L"#E2E2E2");
+    p.paperShadow = Color(0.0f, 0.0f, 0.0f, 0.10f);
     return p;
 }
 static Palette MakeDark() {
@@ -1395,6 +1402,13 @@ static Palette MakeDark() {
     p.jsonNumber = HexColor(L"#79C0FF");
     p.jsonBool = HexColor(L"#FF7B72");
     p.jsonNull = HexColor(L"#8B949E");
+    p.chromeBg = HexColor(L"#202020");
+    p.chromeHover = HexColor(L"#333333");
+    p.chromeBorder = HexColor(L"#3A3A3A");
+    p.canvasBg = HexColor(L"#2B2B2B");
+    p.paperBg = HexColor(L"#1C1C1C");
+    p.paperBorder = HexColor(L"#363636");
+    p.paperShadow = Color(0.0f, 0.0f, 0.0f, 0.45f);
     return p;
 }
 static Palette MakeWarm() {
@@ -1426,6 +1440,13 @@ static Palette MakeWarm() {
     p.jsonNumber = HexColor(L"#8A4B08");
     p.jsonBool = HexColor(L"#B3261E");
     p.jsonNull = HexColor(L"#8A8175");
+    p.chromeBg = HexColor(L"#F2ECE1");
+    p.chromeHover = HexColor(L"#E9E0D2");
+    p.chromeBorder = HexColor(L"#DED3C4");
+    p.canvasBg = HexColor(L"#EAE2D5");
+    p.paperBg = HexColor(L"#FBF7F0");
+    p.paperBorder = HexColor(L"#E3D8C8");
+    p.paperShadow = Color(0.20f, 0.15f, 0.10f, 0.12f);
     return p;
 }
 static Palette MakeGreen() {
@@ -1457,6 +1478,13 @@ static Palette MakeGreen() {
     p.jsonNumber = HexColor(L"#2A6B52");
     p.jsonBool = HexColor(L"#B3261E");
     p.jsonNull = HexColor(L"#708070");
+    p.chromeBg = HexColor(L"#E8F1E8");
+    p.chromeHover = HexColor(L"#DCE9DC");
+    p.chromeBorder = HexColor(L"#C9DAC9");
+    p.canvasBg = HexColor(L"#DFEBDD");
+    p.paperBg = HexColor(L"#F7FBF6");
+    p.paperBorder = HexColor(L"#D5E3D3");
+    p.paperShadow = Color(0.0f, 0.10f, 0.0f, 0.12f);
     return p;
 }
 const Palette& Palette::Light() { static Palette p = MakeLight(); return p; }

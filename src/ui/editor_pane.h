@@ -101,6 +101,7 @@ private:
     bool suppressChange_ = false;
     bool draggingDivider_ = false;
     int dividerX_ = 0;
+    int dividerW_ = 4;
     int dragLeft_ = 0;
     UINT_PTR previewTimer_ = 0;
     int lastLine_ = -1;

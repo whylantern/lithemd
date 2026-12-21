@@ -24,6 +24,11 @@ namespace {
 enum class Mode { Welcome, Document, Source, Json, Grid, Pdf, Image, Error };
 
 constexpr float kMargin = 44.0f;
+// Edge PDF-style reading surface: a neutral canvas with a centered paper sheet.
+constexpr float kCanvasGap = 16.0f;
+constexpr float kPaperPadX = 56.0f;
+constexpr float kPaperPadTop = 36.0f;
+constexpr float kPaperPadBottom = 48.0f;
 constexpr float kBaseBody = 16.0f;
 constexpr float kWheelLine = 34.0f;
 constexpr int kWelcomeRecentPage = 8;
@@ -285,8 +290,18 @@ void DocView::SetBackground(const std::wstring& path, int opacity, int fit, int 
     backgroundOpacity_ = nextOpacity / 100.0f;
     backgroundFit_ = nextFit;
     backgroundAnchor_ = nextAnchor;
-    if (pathChanged && canvas_) canvas_->ClearImageCache();
+    if (pathChanged) {
+        if (canvas_) canvas_->ClearImageCache();
+        layoutDirty_ = true;
+    }
     InvalidateAll();
+}
+
+void DocView::SetEmbedded(bool embedded) {
+    if (embedded_ == embedded) return;
+    embedded_ = embedded;
+    layoutDirty_ = true;
+    if (doc_) RefreshLayout();
 }
 
 void DocView::ClearDocument() {
@@ -589,6 +604,7 @@ bool DocView::BeginEdit(std::wstring* error) {
     pane->SetBounds(0, 0, rc.right, rc.bottom);
     editor_ = std::move(pane);
     editScrollFraction_ = ScrollFraction();
+    UpdateScrollBars();
     FocusEdit();
     if (events_.editStateChanged) events_.editStateChanged();
     if (events_.statusChanged) events_.statusChanged();
@@ -947,14 +963,17 @@ void DocView::RelayoutIfNeeded() {
     lastWidth_ = viewW;
     layoutDirty_ = false;
     auto lay = std::make_shared<Layout>();
-    float contentW = std::min(viewW - 2 * kMargin, (float)contentWidth_);
-    if (contentW < 220) contentW = std::max(120.0f, viewW - 24.0f);
+    float gap = embedded_ ? 0.0f : kCanvasGap;
+    float maxPaperW = std::max(240.0f, viewW - 2.0f * gap);
+    float padX = std::min(kPaperPadX, std::max(16.0f, (maxPaperW - 240.0f) * 0.5f));
+    float paperW = std::min(maxPaperW, (float)contentWidth_ + 2.0f * padX);
+    float contentW = std::max(120.0f, paperW - 2.0f * padX);
     float left = (viewW - contentW) / 2;
-    if (left < 16) left = 16;
+    if (left < 12) left = 12;
     float z = (float)zoom_;
     float fs = (float)fontScale_;
-    float y = 26.0f * z;
-    float bottomPad = 40.0f * z;
+    float y = gap + kPaperPadTop;
+    float bottomPad = kPaperPadBottom + gap;
     int previousChatGroup = -1;
     bool previousWasHeading = false;
 
@@ -1246,8 +1265,13 @@ void DocView::RelayoutIfNeeded() {
         g.h += 12 * z;
         lay->groups.push_back(g);
     }
-    lay->height = y + bottomPad + 10.0f * z;
+    lay->height = std::max(y + bottomPad + 10.0f * z,
+                           gap * 2.0f + kPaperPadTop + kPaperPadBottom + 24.0f);
     lay->width = viewW;
+    paperVisible_ = backgroundPath_.empty();
+    paperX_ = (viewW - paperW) * 0.5f;
+    paperW_ = paperW;
+    paperH_ = std::max(1.0f, lay->height - 2.0f * gap);
     layout_ = std::move(lay);
     if (pendingScrollFrac_ >= 0) {
         float viewH = heightDip();
@@ -1276,6 +1300,20 @@ void DocView::UpdateScrollBars() {
     float viewH = (rc.bottom - rc.top) / scale;
     if (viewW < 1) viewW = 1;
     if (viewH < 1) viewH = 1;
+    if (editor_) {
+        // While editing, the native editor and preview own their scrollbars;
+        // the outer view only hosts the split and must not show its own.
+        if (vertScrollShown_ || horzScrollShown_) {
+            vertScrollShown_ = false;
+            horzScrollShown_ = false;
+            ShowScrollBar(hwnd_, SB_VERT, FALSE);
+            ShowScrollBar(hwnd_, SB_HORZ, FALSE);
+        }
+        scrollMaxX_ = scrollMaxY_ = 0;
+        scrollMetricsValid_ = true;
+        if (events_.statusChanged) events_.statusChanged();
+        return;
+    }
     Mode m = Mode::Welcome;
     if (!errorMessage_.empty()) m = Mode::Error;
     else if (!doc_) m = Mode::Welcome;
@@ -1291,7 +1329,10 @@ void DocView::UpdateScrollBars() {
         if (layoutDirty_ || !layout_) RelayoutIfNeeded();
         if (layout_) {
             totalH = layout_->height;
-            totalW = layout_->width;
+            // Document layout always wraps to the view width; never show a
+            // horizontal scrollbar just because the vertical one narrowed the
+            // client area after the last relayout.
+            totalW = viewW;
         }
     } else if (m == Mode::Source) {
         if (!source_.built) BuildSource();
@@ -1332,8 +1373,8 @@ void DocView::UpdateScrollBars() {
             float pageBase = std::min(viewW - 96.0f, 900.0f);
             if (pageBase < 260) pageBase = std::max(180.0f, viewW - 40.0f);
             float pageW = pageBase * (float)zoom_;
-            float gap = 20.0f;
-            float h = 26.0f;
+            float gap = 18.0f;
+            float h = 18.0f;
             for (int i = 0; i < pdf_->PageCount(); i++) {
                 float pw = 1, ph = 1;
                 pdf_->PageSize(i, pw, ph);
@@ -1380,14 +1421,12 @@ void DocView::UpdateScrollBars() {
     SetScrollInfo(hwnd_, SB_HORZ, &si, TRUE);
     bool showV = maxY > 0.5f;
     bool showH = maxX > 0.5f;
-    if (showV != vertScrollShown_) {
-        vertScrollShown_ = showV;
-        ShowScrollBar(hwnd_, SB_VERT, showV);
-    }
-    if (showH != horzScrollShown_) {
-        horzScrollShown_ = showH;
-        ShowScrollBar(hwnd_, SB_HORZ, showH);
-    }
+    // Always apply both states: the window is created with WS_VSCROLL |
+    // WS_HSCROLL, and some hosts re-sync non-client chrome after a resize.
+    vertScrollShown_ = showV;
+    horzScrollShown_ = showH;
+    ShowScrollBar(hwnd_, SB_VERT, showV);
+    ShowScrollBar(hwnd_, SB_HORZ, showH);
     if (events_.statusChanged) events_.statusChanged();
     lastScrollStatusTick_ = GetTickCount64();
     // The home page itself never scrolls; the recent-file list has its own
@@ -2042,10 +2081,19 @@ void DocView::PaintError(Canvas& c) {
 
 void DocView::PaintDocument(Canvas& c) {
     if (!layout_) return;
+    auto& p = c.palette();
+    const bool plainCanvas = !exporting_ && backgroundPath_.empty();
+    if (plainCanvas) c.FillRect(0, 0, c.widthDip(), c.heightDip(), p.canvasBg);
     c.PushClip(0, 0, c.widthDip(), c.heightDip());
     c.SetTransform(0, -scrollY_);
+    if (plainCanvas && paperVisible_ && paperW_ > 1.0f) {
+        float px = paperX_, py = embedded_ ? 0.0f : kCanvasGap, pw = paperW_, ph = paperH_;
+        // Soft layered shadow + crisp paper sheet, like an Edge PDF page.
+        c.FillRound(px + 1.0f, py + 3.0f, pw, ph, 8, p.paperShadow);
+        c.FillRound(px, py, pw, ph, 8, p.paperBg);
+        c.StrokeRound(px, py, pw, ph, 8, p.paperBorder);
+    }
     float z = (float)zoom_;
-    auto& p = c.palette();
     for (auto& g : layout_->groups) {
         if (g.y + g.h < scrollY_ - 80 || g.y > scrollY_ + c.heightDip() + 80) continue;
         Color bg = g.role == 1 ? p.accentSoft : p.surface;
@@ -2563,6 +2611,9 @@ void DocView::PaintGrid(Canvas& c) {
 
 void DocView::PaintPdf(Canvas& c) {
     c.SetTranslateUi(true);
+    auto& p = c.palette();
+    if (!exporting_ && backgroundPath_.empty())
+        c.FillRect(0, 0, c.widthDip(), c.heightDip(), p.canvasBg);
     if (!pdf_) {
         c.DrawText(pdfState_.error.empty() ? L"PDF 渲染不可用" : pdfState_.error, 40, 40,
                    c.widthDip() - 80, 80, 14, c.palette().muted, false, false,
@@ -2578,18 +2629,17 @@ void DocView::PaintPdf(Canvas& c) {
     float pageBase = std::min(c.widthDip() - 96.0f, 900.0f);
     if (pageBase < 260) pageBase = std::max(180.0f, c.widthDip() - 40.0f);
     float pageW = pageBase * z;
-    float gap = 20.0f;
-    float y = 26.0f - scrollY_;
-    auto& p = c.palette();
+    float gap = 18.0f;
+    float y = 18.0f - scrollY_;
     for (int i = 0; i < pdf_->PageCount(); i++) {
         float pw = 1, ph = 1;
         pdf_->PageSize(i, pw, ph);
         float pageH = pageW * (ph / std::max(1.0f, pw));
         if (y + pageH < -40 || y > c.heightDip() + 40) { y += pageH + gap; continue; }
         float x = (c.widthDip() - pageW) / 2 - (scrollX_ > 0 ? scrollX_ : 0);
-        c.FillRound(x + 2, y + 3, pageW, pageH, 2, HexColor(L"#000000", 0.12f));
-        c.FillRect(x, y, pageW, pageH, HexColor(L"#FFFFFF"));
-        c.StrokeRect(x, y, pageW, pageH, p.border, 1);
+        c.FillRound(x + 1.0f, y + 3.0f, pageW, pageH, 4, p.paperShadow);
+        c.FillRound(x, y, pageW, pageH, 4, HexColor(L"#FFFFFF"));
+        c.StrokeRound(x, y, pageW, pageH, 4, p.paperBorder);
         int maxPx = exporting_ ? 12000 : 2400;
         int targetPx = (int)Clampf(pageW * c.scale() * 1.35f, 300.0f, (float)maxPx);
         if (i >= (int)pdfState_.pages.size()) {
@@ -2644,6 +2694,9 @@ void DocView::PaintPdf(Canvas& c) {
 
 void DocView::PaintImage(Canvas& c) {
     c.SetTranslateUi(true);
+    auto& imgPal = c.palette();
+    if (!exporting_ && backgroundPath_.empty())
+        c.FillRect(0, 0, c.widthDip(), c.heightDip(), imgPal.canvasBg);
     if (!doc_ || !doc_->image) {
         c.DrawText(L"无法显示图片", 40, 40, c.widthDip() - 80, 40, 14, c.palette().muted, false, false,
                    DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -3863,6 +3916,61 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         scrollX_ = std::max(0.0f, scrollX_ + step);
         UpdateScrollPosition();
         return 0;
+    }
+    case WM_GESTURENOTIFY: {
+        // Edge-like touch reading: one-finger pan + two-finger pinch zoom.
+        GESTURECONFIG gc[2]{};
+        gc[0].dwID = GID_PAN;
+        gc[0].dwWant = GC_PAN_WITH_SINGLE_FINGER_VERTICALLY |
+                       GC_PAN_WITH_SINGLE_FINGER_HORIZONTALLY |
+                       GC_PAN_WITH_GUTTER | GC_PAN_WITH_INERTIA;
+        gc[0].dwBlock = 0;
+        gc[1].dwID = GID_ZOOM;
+        gc[1].dwWant = GC_ZOOM;
+        gc[1].dwBlock = 0;
+        SetGestureConfig(hwnd_, 0, 2, gc, sizeof(GESTURECONFIG));
+        break;
+    }
+    case WM_GESTURE: {
+        GESTUREINFO gi{};
+        gi.cbSize = sizeof(gi);
+        if (!GetGestureInfo((HGESTUREINFO)lp, &gi)) break;
+        bool handled = false;
+        if (gi.dwID == GID_PAN && !inkMode_ && !inkDrawing_ && !editor_) {
+            if (gi.dwFlags & GF_BEGIN) {
+                gesturePanning_ = true;
+                gestureLast_.x = gi.ptsLocation.x;
+                gestureLast_.y = gi.ptsLocation.y;
+            } else if (gesturePanning_) {
+                long dx = (long)gi.ptsLocation.x - gestureLast_.x;
+                long dy = (long)gi.ptsLocation.y - gestureLast_.y;
+                gestureLast_.x = gi.ptsLocation.x;
+                gestureLast_.y = gi.ptsLocation.y;
+                if (!(gi.dwFlags & GF_END)) {
+                    float scale = GetDpiForWindow(hwnd_) / 96.0f;
+                    if (scale <= 0.01f) scale = 1.0f;
+                    ScrollBy(-(float)dx / scale, -(float)dy / scale);
+                }
+            }
+            if (gi.dwFlags & GF_END) gesturePanning_ = false;
+            handled = true;
+        } else if (gi.dwID == GID_ZOOM && doc_ && !editor_) {
+            ULONGLONG dist = gi.ullArguments;
+            if (gi.dwFlags & GF_BEGIN) {
+                gestureZoomStart_ = dist;
+                gestureZoomBase_ = zoom_;
+            } else if (gestureZoomStart_ > 0 && dist > 0) {
+                double factor = (double)dist / (double)gestureZoomStart_;
+                double next = std::clamp(gestureZoomBase_ * factor, 0.6, 2.5);
+                if (std::abs(next - zoom_) > 0.004) SetZoom(next);
+            }
+            handled = true;
+        }
+        if (handled) {
+            CloseGestureInfoHandle((HGESTUREINFO)lp);
+            return 0;
+        }
+        break;
     }
     case WM_LBUTTONDOWN:
         OnMouseDown(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), (wp & MK_CONTROL) != 0);

@@ -84,6 +84,8 @@ struct Palette {
     bool dark = false;
     Color bg, surface, surfaceAlt, fg, muted, border, codeBg, accent, accentSoft, hover, tableHead;
     Color danger, dangerSoft, quoteBar, selection;
+    // Reader chrome / canvas / paper roles (Edge-style reading and editing UI).
+    Color chromeBg, chromeHover, chromeBorder, canvasBg, paperBg, paperBorder, paperShadow;
     Color codeKeyword, codeString, codeNumber, codeComment, codeType, codePunct;
     Color jsonKey, jsonString, jsonNumber, jsonBool, jsonNull;
     static const Palette& Light();
