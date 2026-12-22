@@ -670,6 +670,31 @@ void Canvas::DrawText(const std::wstring& text, float x, float y, float w, float
     if (b) target_->DrawTextLayout(D2D1::Point2F(x, y), layout.Get(), b);
 }
 
+void Canvas::DrawTextBox(const std::wstring& text, float x, float y, float w, float h, float size,
+                        const Color& color, bool bold, bool italic, bool underline,
+                        const std::wstring& family, int align, bool wrap) {
+    if (!target_ || text.empty()) return;
+    auto& eng = Engine::Instance();
+    if (!eng.Init()) return;
+    std::wstring fam = family.empty() ? FontFamilyBody() : family;
+    ComPtr<IDWriteTextFormat> fmt;
+    if (FAILED(eng.DWrite()->CreateTextFormat(fam.c_str(), nullptr,
+            bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+            italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, std::max(6.0f, size), L"zh-CN", &fmt))) return;
+    fmt->SetTextAlignment(align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER
+                                     : (align == 2 ? DWRITE_TEXT_ALIGNMENT_TRAILING
+                                                   : DWRITE_TEXT_ALIGNMENT_LEADING));
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    fmt->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(eng.DWrite()->CreateTextLayout(text.c_str(), (UINT32)text.size(), fmt.Get(),
+            std::max(1.0f, w), std::max(1.0f, h), &layout))) return;
+    if (underline) layout->SetUnderline(TRUE, DWRITE_TEXT_RANGE{ 0, (UINT32)text.size() });
+    auto* b = Brush(color);
+    if (b) target_->DrawTextLayout(D2D1::Point2F(x, y), layout.Get(), b);
+}
+
 void Canvas::DrawIcon(const std::wstring& glyph, float x, float y, float w, float h, float size, const Color& color) {
     if (!target_ || glyph.empty()) return;
     ComPtr<IDWriteTextFormat> fmt;

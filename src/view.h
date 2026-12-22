@@ -85,6 +85,14 @@ struct InkText {
     float size = 20.0f;
     float rotation = 0.0f;
     int group = 0;
+    float width = 0.0f; // wrap width in content DIP; 0 = auto
+    std::wstring font;  // empty = built-in body font
+    bool bold = false;
+    bool italic = false;
+    bool underline = false;
+    int align = 0;      // 0 leading, 1 center, 2 trailing
+    float bgAlpha = 0.0f;
+    bool border = false;
 };
 
 class DocView {
@@ -133,6 +141,7 @@ public:
     Document* Doc() const { return doc_.get(); }
     bool HasDocument() const { return doc_ != nullptr; }
     bool CanAnnotate() const;
+    bool AnnotationsVisible() const;
     bool InkMode() const { return inkMode_; }
     void SetInkMode(bool on);
     void UndoInk();
@@ -301,10 +310,16 @@ private:
         int start = 0;
         int length = 0;
         Color color = Color(1.0f, 0.82f, 0.18f, 0.34f);
+        int id = 0;
+        std::wstring quote;
+        std::wstring note;
     };
     struct PdfHighlight {
         std::vector<DRect> rects; // normalized page coordinates, y down
         Color color = Color(1.0f, 0.82f, 0.18f, 0.34f);
+        int id = 0;
+        std::wstring quote;
+        std::wstring note;
     };
     struct InkSnapshot {
         std::vector<InkStroke> strokes;
@@ -322,7 +337,7 @@ private:
         int groupSeq = 1;
     };
     struct InkItemRef {
-        int kind = 0; // 0 stroke, 1 shape, 2 text
+        int kind = 0; // 0 stroke, 1 shape, 2 text, 3 text highlight id, 4 pdf highlight id
         int index = -1;
     };
     struct InkButton {
@@ -330,6 +345,7 @@ private:
         int action = 0;
     };
     bool inkMode_ = false;
+    bool annotationsVisible_ = true;
     int inkTool_ = 0; // 0 pen, 1 eraser, 2 line, 3 arrow, 4 rectangle, 5 ellipse, 6 text, 7 select, 8 PDF highlighter
     bool inkDrawing_ = false;
     bool inkFreehandActive_ = false;
@@ -357,6 +373,13 @@ private:
     HBRUSH inkEditBrush_ = nullptr;
     InkPoint inkTextAnchor_;
     float inkTextSize_ = 20.0f;
+    InkText inkEditTemplate_;
+    int inkEditIndex_ = -1;
+    ULONGLONG inkLastClickTick_ = 0;
+    InkPoint inkLastClickPos_;
+    int inkLastClickKind_ = -1;
+    int inkLastClickIndex_ = -1;
+    int nextHighlightId_ = 1;
     std::vector<InkItemRef> inkSelection_;
     bool inkLassoing_ = false;
     bool inkLassoMoved_ = false;
@@ -376,6 +399,36 @@ private:
     DRect inkSelectionBarRect_;
     std::map<int, std::vector<PdfHighlight>> pdfHighlights_;
     std::vector<TextHighlight> textHighlights_;
+    struct CommentIcon {
+        DRect rect;
+        int kind = 0;
+        int id = 0;
+    };
+    struct ReadSelState {
+        bool active = false;
+        bool dragging = false;
+        bool moved = false;
+        bool pdf = false;
+        int ab = 0, ap = 0, fb = 0, fp = 0;
+        int apage = -1, achar = 0, fpage = -1, fchar = 0;
+        float downX = 0, downY = 0;
+    };
+    struct ReadBarButton {
+        DRect rect;
+        int action = 0;
+    };
+    ReadSelState readSel_;
+    DRect readBarRect_;
+    std::vector<ReadBarButton> readBarButtons_;
+    std::vector<CommentIcon> commentIcons_;
+    int hoverCommentKind_ = 0;
+    int hoverCommentId_ = 0;
+    HWND commentEdit_ = nullptr;
+    HFONT commentEditFont_ = nullptr;
+    HBRUSH commentEditBrush_ = nullptr;
+    int commentKind_ = 0;
+    int commentId_ = 0;
+    std::wstring commentTemplate_;
     std::vector<TextHighlight> textHighlightPending_;
     bool textHighlighting_ = false;
     int textHighlightStartBlock_ = 0;
@@ -515,6 +568,34 @@ private:
     void InkDrawShape(class Canvas& c, const InkShape& shape);
     void InkDrawTextItem(class Canvas& c, const InkText& text);
     float InkTextWidth(const std::wstring& text, float size) const;
+    void InkTextBoxSize(const InkText& text, float& w, float& h) const;
+    void InkApplyTextStyle(int action);
+    TextHighlight* FindTextHighlight(int id, int* index = nullptr);
+    PdfHighlight* FindPdfHighlight(int id, int* page = nullptr, int* index = nullptr);
+    bool HighlightBoundsScreen(int kind, int id, float& x0, float& y0, float& x1, float& y1) const;
+    bool SelectionHasVector() const;
+    void ApplySelectedColor(const Color& color);
+    void CopySelectedHighlightQuote();
+    void PaintComments(class Canvas& c);
+    void InkOpenComment(int kind, int id, float sx, float sy);
+    void InkCommitComment();
+    void InkCancelComment();
+    void InkCloseCommentEditor();
+    void OpenCommentForSelection();
+    bool ReadSelDocHit(float sx, float sy, int& block, int& pos, float& cx, float& cy) const;
+    bool ReadSelPdfHit(float sx, float sy, int& page, int& ch, float& cx, float& cy);
+    bool ReadSelDocRects(std::vector<DRect>& rects) const;
+    bool ReadSelPdfRects(int page, std::vector<DRect>& rects);
+    bool ReadSelBounds(DRect& bounds);
+    std::wstring ReadSelText() const;
+    void ReadSelClear();
+    void ReadSelBegin(float sx, float sy);
+    void ReadSelUpdate(float sx, float sy);
+    void ReadSelFinish();
+    void ReadSelAction(int action);
+    void ReadSelApplyHighlight(bool comment);
+    void PaintReadSelection(class Canvas& c);
+    bool InkOpenTextEditorAt(int index, float sx = -1.0f, float sy = -1.0f);
     const std::vector<Color>& InkPalette() const { return inkColors_; }
     void PaintInk(class Canvas& c, bool exportOnly = false);
     void PaintContent(class Canvas& c, bool exportOnly = false);
@@ -527,7 +608,7 @@ private:
     void InkEnd();
     void BuildSourceRows(float width);
     void InkEraseAt(float x, float y);
-    void InkOpenTextEditor(float x, float y);
+    void InkOpenTextEditor(float x, float y, int editIndex = -1);
     void InkCommitText();
     void InkCancelText();
     void InkCloseTextEditor();

@@ -265,6 +265,7 @@ void DocView::SetSettings(Settings* settings) {
                              Settings::MinBackgroundFit, Settings::MaxBackgroundFit);
         int anchor = std::clamp(settings_->backgroundAnchor,
                                 Settings::MinBackgroundAnchor, Settings::MaxBackgroundAnchor);
+        bool showAnnotations = settings_->showAnnotations;
         if (settings_->backgroundImage != backgroundPath_ ||
             opacity != (int)std::lround(backgroundOpacity_ * 100.0f) ||
             fit != backgroundFit_ || anchor != backgroundAnchor_) {
@@ -274,6 +275,10 @@ void DocView::SetSettings(Settings* settings) {
             backgroundFit_ = fit;
             backgroundAnchor_ = anchor;
             if (pathChanged && canvas_) canvas_->ClearImageCache();
+            InvalidateAll();
+        }
+        if (showAnnotations != annotationsVisible_) {
+            annotationsVisible_ = showAnnotations;
             InvalidateAll();
         }
     }
@@ -389,6 +394,11 @@ void DocView::ClearDocument() {
     json_ = JsonState{};
     source_ = SourceState{};
     if (inkEdit_) InkCancelText();
+    if (commentEdit_) InkCloseCommentEditor();
+    hoverCommentKind_ = 0;
+    hoverCommentId_ = 0;
+    commentIcons_.clear();
+    ReadSelClear();
     inkLayers_.clear();
     inkCurrent_ = InkStroke{};
     inkCurrentShape_ = InkShape{};
@@ -409,6 +419,7 @@ void DocView::ClearDocument() {
     inkSelectionBarRect_ = DRect{};
     pdfHighlights_.clear();
     textHighlights_.clear();
+    nextHighlightId_ = 1;
     textHighlightPending_.clear();
     textHighlighting_ = false;
     pdfTextCache_.clear();
@@ -491,6 +502,7 @@ void DocView::SetDocument(std::unique_ptr<Document> doc, bool preserveScroll, bo
     inkSelectionBarRect_ = DRect{};
     pdfHighlights_.clear();
     textHighlights_.clear();
+    nextHighlightId_ = 1;
     textHighlightPending_.clear();
     textHighlighting_ = false;
     pdfTextCache_.clear();
@@ -576,6 +588,7 @@ void DocView::SetError(const std::wstring& message, const std::wstring& path, co
     inkSelectionBarRect_ = DRect{};
     pdfHighlights_.clear();
     textHighlights_.clear();
+    nextHighlightId_ = 1;
     textHighlightPending_.clear();
     textHighlighting_ = false;
     pdfTextCache_.clear();
@@ -1670,6 +1683,8 @@ void DocView::PaintContent(Canvas& c, bool exportOnly) {
     // are drawn on top so text can never cover the interactive controls.
     c.SetTranslateUi(false);
     PaintInk(c, exportOnly);
+    if (!exportOnly) PaintComments(c);
+    if (!exportOnly) PaintReadSelection(c);
     if (!exportOnly) {
         if (!inkMode_) DrawCopyButton(c);
         if (inkMode_) PaintInkToolbar(c);
@@ -2327,6 +2342,7 @@ void DocView::PaintDocument(Canvas& c) {
 }
 
 void DocView::PaintTextHighlights(Canvas& c) {
+    if (!AnnotationsVisible()) return;
     if (!doc_ || !layout_ || (textHighlights_.empty() && textHighlightPending_.empty())) return;
     auto drawRanges = [&](const std::vector<TextHighlight>& ranges, bool pending) {
         for (auto& range : ranges) {
@@ -2395,6 +2411,515 @@ void DocView::CollectTextHighlightHits(float sx, float sy, float radius,
             if (touched) hits.push_back(i);
             break;
         }
+    }
+}
+
+bool DocView::HighlightBoundsScreen(int kind, int id, float& x0, float& y0, float& x1, float& y1) const {
+    x0 = y0 = 1e9f;
+    x1 = y1 = -1e9f;
+    auto include = [&](float x, float y) {
+        x0 = std::min(x0, x); y0 = std::min(y0, y);
+        x1 = std::max(x1, x); y1 = std::max(y1, y);
+    };
+    if (kind == 3) {
+        if (!doc_ || !layout_) return false;
+        for (auto& h : textHighlights_) {
+            if (h.id != id || h.block < 0 || h.block >= (int)doc_->blocks.size()) continue;
+            for (auto& item : layout_->items) {
+                if (item.block != &doc_->blocks[(size_t)h.block] || !item.main.layout) continue;
+                int textLen = (int)item.main.text.size();
+                int start = std::clamp(h.start, 0, textLen);
+                int length = std::clamp(h.length, 0, textLen - start);
+                if (length <= 0) break;
+                UINT32 count = 0;
+                item.main.layout->HitTestTextRange((UINT32)start, (UINT32)length, 0, 0,
+                                                   nullptr, 0, &count);
+                if (!count) break;
+                std::vector<DWRITE_HIT_TEST_METRICS> metrics(count);
+                if (FAILED(item.main.layout->HitTestTextRange((UINT32)start, (UINT32)length, 0, 0,
+                                                              metrics.data(), count, &count)))
+                    break;
+                for (auto& m : metrics) {
+                    if (m.width <= 0 || m.height <= 0) continue;
+                    float rx = item.contentX + m.left;
+                    float ry = item.contentY + m.top - scrollY_;
+                    include(rx, ry);
+                    include(rx + m.width, ry + m.height);
+                }
+                break;
+            }
+            break;
+        }
+    } else if (kind == 4) {
+        for (auto& entry : pdfHighlights_) {
+            for (auto& h : entry.second) {
+                if (h.id != id) continue;
+                float px = 0, py = 0, pw = 0, ph = 0;
+                if (!PdfPageRect(entry.first, px, py, pw, ph)) return false;
+                for (auto& r : h.rects) {
+                    float rx = px + r.x * pw, ry = py + r.y * ph;
+                    include(rx, ry);
+                    include(rx + r.w * pw, ry + r.h * ph);
+                }
+                return x1 >= x0;
+            }
+        }
+    }
+    return x1 >= x0;
+}
+
+void DocView::CopySelectedHighlightQuote() {
+    for (auto& ref : inkSelection_) {
+        if (ref.kind == 3) {
+            TextHighlight* h = FindTextHighlight(ref.index);
+            if (!h) continue;
+            std::wstring quote = h->quote;
+            if (quote.empty() && doc_ && layout_ && h->block >= 0 &&
+                h->block < (int)doc_->blocks.size()) {
+                for (auto& item : layout_->items) {
+                    if (item.block != &doc_->blocks[(size_t)h->block] || !item.main.layout) continue;
+                    int len = (int)item.main.text.size();
+                    int start = std::clamp(h->start, 0, len);
+                    int count = std::clamp(h->length, 0, len - start);
+                    if (count > 0) quote = item.main.text.substr((size_t)start, (size_t)count);
+                    break;
+                }
+            }
+            if (!quote.empty()) SetClipboardText(hwnd_, quote);
+            return;
+        }
+        if (ref.kind == 4) {
+            PdfHighlight* h = FindPdfHighlight(ref.index);
+            if (!h) continue;
+            std::wstring quote = h->quote;
+            int page = -1;
+            FindPdfHighlight(ref.index, &page, nullptr);
+            if (quote.empty() && page >= 0) {
+                LoadPdfText(page);
+                auto it = pdfTextCache_.find(page);
+                if (it != pdfTextCache_.end()) {
+                    for (auto& c : it->second) {
+                        float cx = (c.left + c.right) / 2.0f, cy = (c.top + c.bottom) / 2.0f;
+                        bool inside = false;
+                        for (auto& r : h->rects) {
+                            if (cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h) {
+                                inside = true;
+                                break;
+                            }
+                        }
+                        if (inside) quote.push_back(c.ch);
+                    }
+                }
+            }
+            if (!quote.empty()) SetClipboardText(hwnd_, quote);
+            return;
+        }
+    }
+}
+
+
+bool DocView::ReadSelDocHit(float sx, float sy, int& block, int& pos, float& cx, float& cy) const {
+    if (!doc_ || !layout_ || sourceMode_) return false;
+    int itemIndex = HitBlock(sx, sy + scrollY_);
+    if (itemIndex < 0 || itemIndex >= (int)layout_->items.size()) return false;
+    auto& item = layout_->items[(size_t)itemIndex];
+    if (!item.main.layout || item.main.text.empty()) return false;
+    BOOL trailing = FALSE, inside = FALSE;
+    DWRITE_HIT_TEST_METRICS m{};
+    if (FAILED(item.main.layout->HitTestPoint(sx - item.contentX, sy + scrollY_ - item.contentY,
+                                              &trailing, &inside, &m)))
+        return false;
+    if (!inside || m.width <= 0 || m.height <= 0) return false;
+    float top = item.contentY + m.top - scrollY_;
+    if (sy < top - 2.0f || sy > top + m.height + 2.0f) return false;
+    int b = (int)(item.block - doc_->blocks.data());
+    if (b < 0 || b >= (int)doc_->blocks.size()) return false;
+    block = b;
+    pos = std::clamp((int)m.textPosition + (trailing ? (int)m.length : 0), 0, (int)item.main.text.size());
+    cx = item.contentX + m.left + (trailing ? m.width : 0.0f);
+    cy = top + m.height * 0.5f;
+    return true;
+}
+
+bool DocView::ReadSelPdfHit(float sx, float sy, int& page, int& ch, float& cx, float& cy) {
+    if (!pdf_) return false;
+    int foundPage = -1;
+    float px = 0, py = 0, pwScr = 0, phScr = 0;
+    for (int i = 0; i < pdf_->PageCount(); i++) {
+        float x, y, w, h;
+        if (!PdfPageRect(i, x, y, w, h)) continue;
+        if (sx >= x && sx <= x + w && sy >= y && sy <= y + h) {
+            foundPage = i; px = x; py = y; pwScr = w; phScr = h;
+            break;
+        }
+    }
+    if (foundPage < 0) return false;
+    LoadPdfText(foundPage);
+    auto it = pdfTextCache_.find(foundPage);
+    if (it == pdfTextCache_.end() || it->second.empty()) return false;
+    auto& chars = it->second;
+    int best = -1;
+    float bestDist = 1e9f;
+    for (size_t i = 0; i < chars.size(); i++) {
+        auto& c = chars[i];
+        float rx = px + c.left * pwScr, ry = py + c.top * phScr;
+        float rw = (c.right - c.left) * pwScr, rh = (c.bottom - c.top) * phScr;
+        if (sx >= rx - 2.0f && sx <= rx + rw + 2.0f && sy >= ry - 2.0f && sy <= ry + rh + 2.0f) {
+            best = (int)i; bestDist = 0.0f;
+            break;
+        }
+        float dx = sx < rx ? rx - sx : (sx > rx + rw ? sx - (rx + rw) : 0.0f);
+        float dy = sy < ry ? ry - sy : (sy > ry + rh ? sy - (ry + rh) : 0.0f);
+        float d = dx * dx + dy * dy;
+        if (dy <= 12.0f && dx <= 70.0f && d < bestDist) {
+            bestDist = d;
+            best = (int)i;
+        }
+    }
+    if (best < 0) return false;
+    page = foundPage;
+    ch = best;
+    auto& c = chars[(size_t)best];
+    cx = px + (sx > px + c.right * pwScr ? c.right : (sx < px + c.left * pwScr ? c.left : (sx - px) / std::max(1.0f, pwScr))) * pwScr;
+    cy = py + (c.top + c.bottom) * 0.5f * phScr;
+    return true;
+}
+
+bool DocView::ReadSelDocRects(std::vector<DRect>& rects) const {
+    rects.clear();
+    if (!readSel_.active || readSel_.pdf || !doc_ || !layout_) return false;
+    int b0 = readSel_.ab, b1 = readSel_.fb, p0 = readSel_.ap, p1 = readSel_.fp;
+    if (b0 > b1 || (b0 == b1 && p0 > p1)) {
+        std::swap(b0, b1); std::swap(p0, p1);
+    }
+    for (auto& item : layout_->items) {
+        if (!item.main.layout) continue;
+        int b = (int)(item.block - doc_->blocks.data());
+        if (b < b0 || b > b1) continue;
+        int len = (int)item.main.text.size();
+        int start = (b == b0) ? std::clamp(p0, 0, len) : 0;
+        int end = (b == b1) ? std::clamp(p1, 0, len) : len;
+        if (end <= start) continue;
+        UINT32 count = 0;
+        item.main.layout->HitTestTextRange((UINT32)start, (UINT32)(end - start), 0, 0,
+                                           nullptr, 0, &count);
+        if (!count) continue;
+        std::vector<DWRITE_HIT_TEST_METRICS> metrics(count);
+        if (FAILED(item.main.layout->HitTestTextRange((UINT32)start, (UINT32)(end - start), 0, 0,
+                                                      metrics.data(), count, &count)))
+            continue;
+        for (auto& m : metrics) {
+            if (m.width <= 0 || m.height <= 0) continue;
+            float rx = item.contentX + m.left;
+            float ry = item.contentY + m.top - scrollY_;
+            rects.push_back({ rx, ry, m.width, m.height });
+        }
+    }
+    return !rects.empty();
+}
+
+bool DocView::ReadSelPdfRects(int page, std::vector<DRect>& rects) {
+    rects.clear();
+    if (!readSel_.active || !readSel_.pdf || !pdf_) return false;
+    int pa = readSel_.apage, pb = readSel_.fpage;
+    int ca = readSel_.achar, cb = readSel_.fchar;
+    if (pa > pb || (pa == pb && ca > cb)) { std::swap(pa, pb); std::swap(ca, cb); }
+    if (page < pa || page > pb) return false;
+    float px = 0, py = 0, pwScr = 0, phScr = 0;
+    if (!PdfPageRect(page, px, py, pwScr, phScr)) return false;
+    LoadPdfText(page);
+    auto it = pdfTextCache_.find(page);
+    if (it == pdfTextCache_.end() || it->second.empty()) return false;
+    auto& chars = it->second;
+    int n = (int)chars.size();
+    int start = (page == pa) ? std::clamp(ca, 0, n - 1) : 0;
+    int end = (page == pb) ? std::clamp(cb, 0, n - 1) : n - 1;
+    if (end < start) std::swap(start, end);
+    struct LineRect { float x0, y0, x1, y1; };
+    std::vector<LineRect> lines;
+    for (int i = start; i <= end; i++) {
+        auto& c = chars[(size_t)i];
+        if (c.ch == L' ' || c.ch == L'\t') continue;
+        float x0 = c.left * pwScr, x1 = c.right * pwScr;
+        float y0 = c.top * phScr, y1 = c.bottom * phScr;
+        if (x1 <= x0 || y1 <= y0) continue;
+        bool merged = false;
+        if (!lines.empty()) {
+            auto& l = lines.back();
+            float avgH = std::max(1.0f, (l.y1 - l.y0));
+            if (std::abs(l.y0 - y0) < avgH * 0.35f && std::abs(l.y1 - y1) < avgH * 0.35f &&
+                x0 >= l.x1 - avgH * 0.4f && x0 <= l.x1 + avgH * 1.2f) {
+                l.x1 = std::max(l.x1, x1);
+                l.x0 = std::min(l.x0, x0);
+                l.y0 = std::min(l.y0, y0);
+                l.y1 = std::max(l.y1, y1);
+                merged = true;
+            }
+        }
+        if (!merged) lines.push_back({ x0, y0, x1, y1 });
+    }
+    for (auto& l : lines)
+        rects.push_back({ px + l.x0, py + l.y0, l.x1 - l.x0, l.y1 - l.y0 });
+    return !rects.empty();
+}
+
+bool DocView::ReadSelBounds(DRect& bounds) {
+    bounds = DRect{};
+    if (!readSel_.active) return false;
+    std::vector<DRect> rects;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    auto include = [&](const DRect& r) {
+        x0 = std::min(x0, r.x); y0 = std::min(y0, r.y);
+        x1 = std::max(x1, r.x + r.w); y1 = std::max(y1, r.y + r.h);
+    };
+    if (readSel_.pdf) {
+        int pa = readSel_.apage, pb = readSel_.fpage;
+        if (pa > pb) std::swap(pa, pb);
+        for (int p = pa; p <= pb; p++) {
+            if (ReadSelPdfRects(p, rects))
+                for (auto& r : rects) include(r);
+        }
+    } else if (ReadSelDocRects(rects)) {
+        for (auto& r : rects) include(r);
+    }
+    if (x1 < x0) return false;
+    bounds = { x0, y0, x1 - x0, y1 - y0 };
+    return true;
+}
+
+std::wstring DocView::ReadSelText() const {
+    std::wstring out;
+    if (!readSel_.active) return out;
+    if (readSel_.pdf) {
+        if (!pdf_) return out;
+        int pa = readSel_.apage, pb = readSel_.fpage;
+        int ca = readSel_.achar, cb = readSel_.fchar;
+        if (pa > pb || (pa == pb && ca > cb)) { std::swap(pa, pb); std::swap(ca, cb); }
+        for (int p = pa; p <= pb; p++) {
+            auto it = pdfTextCache_.find(p);
+            if (it == pdfTextCache_.end()) continue;
+            auto& chars = it->second;
+            int n = (int)chars.size();
+            if (!n) continue;
+            int start = (p == pa) ? std::clamp(ca, 0, n - 1) : 0;
+            int end = (p == pb) ? std::clamp(cb, 0, n - 1) : n - 1;
+            if (end < start) std::swap(start, end);
+            for (int i = start; i <= end; i++) out.push_back(chars[(size_t)i].ch);
+            if (p < pb) out.push_back(L'\n');
+        }
+        return out;
+    }
+    if (!doc_ || !layout_) return out;
+    int b0 = readSel_.ab, b1 = readSel_.fb, p0 = readSel_.ap, p1 = readSel_.fp;
+    if (b0 > b1 || (b0 == b1 && p0 > p1)) { std::swap(b0, b1); std::swap(p0, p1); }
+    for (auto& item : layout_->items) {
+        if (!item.main.layout) continue;
+        int b = (int)(item.block - doc_->blocks.data());
+        if (b < b0 || b > b1) continue;
+        int len = (int)item.main.text.size();
+        int start = (b == b0) ? std::clamp(p0, 0, len) : 0;
+        int end = (b == b1) ? std::clamp(p1, 0, len) : len;
+        if (end <= start) continue;
+        if (!out.empty()) out.push_back(L'\n');
+        out += item.main.text.substr((size_t)start, (size_t)(end - start));
+    }
+    return out;
+}
+
+void DocView::ReadSelClear() {
+    readSel_ = ReadSelState{};
+    readBarButtons_.clear();
+    readBarRect_ = DRect{};
+}
+
+void DocView::ReadSelBegin(float sx, float sy) {
+    ReadSelClear();
+    readSel_.downX = sx;
+    readSel_.downY = sy;
+    if (doc_ && doc_->kind == DocKind::Pdf && pdf_) {
+        int page = -1, ch = 0; float cx = 0, cy = 0;
+        if (!ReadSelPdfHit(sx, sy, page, ch, cx, cy)) return;
+        readSel_.active = true;
+        readSel_.pdf = true;
+        readSel_.dragging = true;
+        readSel_.apage = readSel_.fpage = page;
+        readSel_.achar = readSel_.fchar = ch;
+    } else if (doc_ && layout_) {
+        int block = 0, pos = 0; float cx = 0, cy = 0;
+        if (!ReadSelDocHit(sx, sy, block, pos, cx, cy)) return;
+        readSel_.active = true;
+        readSel_.pdf = false;
+        readSel_.dragging = true;
+        readSel_.ab = readSel_.fb = block;
+        readSel_.ap = readSel_.fp = pos;
+    }
+    if (readSel_.active) SetCapture(hwnd_);
+}
+
+void DocView::ReadSelUpdate(float sx, float sy) {
+    if (!readSel_.active || !readSel_.dragging) return;
+    float dx = sx - readSel_.downX, dy = sy - readSel_.downY;
+    if (dx * dx + dy * dy > 12.0f) readSel_.moved = true;
+    if (!readSel_.moved) return;
+    int block = 0, pos = 0, page = 0, ch = 0;
+    float cx = 0, cy = 0;
+    if (readSel_.pdf) {
+        if (ReadSelPdfHit(sx, sy, page, ch, cx, cy) && pdf_ && page >= 0 && page < pdf_->PageCount()) {
+            if (readSel_.fpage != page || readSel_.fchar != ch) {
+                readSel_.fpage = page; readSel_.fchar = ch;
+                InvalidateAll();
+            }
+        }
+    } else if (ReadSelDocHit(sx, sy, block, pos, cx, cy)) {
+        if (readSel_.fb != block || readSel_.fp != pos) {
+            readSel_.fb = block; readSel_.fp = pos;
+            InvalidateAll();
+        }
+    }
+}
+
+void DocView::ReadSelFinish() {
+    if (!readSel_.dragging) return;
+    readSel_.dragging = false;
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    if (!readSel_.moved) ReadSelClear();
+    InvalidateAll();
+}
+
+void DocView::ReadSelApplyHighlight(bool comment) {
+    if (!readSel_.active || !readSel_.moved) return;
+    InkPushUndo();
+    int firstKind = 0, firstId = 0;
+    float firstX = 0, firstY = 0;
+    DRect bounds;
+    if (ReadSelBounds(bounds)) { firstX = bounds.x; firstY = bounds.y; }
+    bool any = false;
+    if (readSel_.pdf) {
+        if (!pdf_) return;
+        int pa = readSel_.apage, pb = readSel_.fpage;
+        int ca = readSel_.achar, cb = readSel_.fchar;
+        if (pa > pb || (pa == pb && ca > cb)) { std::swap(pa, pb); std::swap(ca, cb); }
+        for (int p = pa; p <= pb; p++) {
+            std::vector<DRect> rects;
+            if (!ReadSelPdfRects(p, rects)) continue;
+            float px = 0, py = 0, pwScr = 0, phScr = 0;
+            if (!PdfPageRect(p, px, py, pwScr, phScr) || pwScr < 1 || phScr < 1) continue;
+            PdfHighlight h;
+            h.id = nextHighlightId_++;
+            h.color = Color(1.0f, 0.82f, 0.18f, 0.34f);
+            for (auto& r : rects) {
+                float nx = (r.x - px) / pwScr, ny = (r.y - py) / phScr;
+                float nw = r.w / pwScr, nh = r.h / phScr;
+                float pad = nh * 0.12f;
+                h.rects.push_back({ nx, ny - pad, nw, nh + pad * 2.0f });
+            }
+            auto it = pdfTextCache_.find(p);
+            if (it != pdfTextCache_.end()) {
+                auto& chars = it->second;
+                int n = (int)chars.size();
+                int start = (p == pa) ? std::clamp(ca, 0, n - 1) : 0;
+                int end = (p == pb) ? std::clamp(cb, 0, n - 1) : n - 1;
+                if (end < start) std::swap(start, end);
+                for (int i = start; i <= end && i < n; i++) h.quote.push_back(chars[(size_t)i].ch);
+            }
+            if (!any) { firstKind = 4; firstId = h.id; }
+            any = true;
+            pdfHighlights_[p].push_back(std::move(h));
+        }
+    } else if (doc_ && layout_) {
+        int b0 = readSel_.ab, b1 = readSel_.fb, p0 = readSel_.ap, p1 = readSel_.fp;
+        if (b0 > b1 || (b0 == b1 && p0 > p1)) { std::swap(b0, b1); std::swap(p0, p1); }
+        for (auto& item : layout_->items) {
+            if (!item.main.layout) continue;
+            int b = (int)(item.block - doc_->blocks.data());
+            if (b < b0 || b > b1) continue;
+            int len = (int)item.main.text.size();
+            int start = (b == b0) ? std::clamp(p0, 0, len) : 0;
+            int end = (b == b1) ? std::clamp(p1, 0, len) : len;
+            if (end <= start) continue;
+            TextHighlight h;
+            h.id = nextHighlightId_++;
+            h.block = b;
+            h.start = start;
+            h.length = end - start;
+            h.quote = item.main.text.substr((size_t)start, (size_t)(end - start));
+            h.color = Color(1.0f, 0.82f, 0.18f, 0.34f);
+            if (!any) { firstKind = 3; firstId = h.id; }
+            any = true;
+            textHighlights_.push_back(std::move(h));
+        }
+    }
+    if (!any) return;
+    MarkNotesDirty();
+    ReadSelClear();
+    InvalidateAll();
+    if (comment && firstKind) InkOpenComment(firstKind, firstId, firstX, firstY);
+}
+
+void DocView::ReadSelAction(int action) {
+    if (action == READ_ACT_HIGHLIGHT) {
+        ReadSelApplyHighlight(false);
+    } else if (action == READ_ACT_COMMENT) {
+        ReadSelApplyHighlight(true);
+    } else if (action == READ_ACT_COPY) {
+        std::wstring text = ReadSelText();
+        if (!text.empty()) SetClipboardText(hwnd_, text);
+    } else if (action == READ_ACT_CLOSE) {
+        ReadSelClear();
+        InvalidateAll();
+    }
+}
+
+void DocView::PaintReadSelection(Canvas& c) {
+    readBarButtons_.clear();
+    readBarRect_ = DRect{};
+    if (!readSel_.active || !readSel_.moved || exporting_) return;
+    std::vector<DRect> rects;
+    if (readSel_.pdf) {
+        int pa = readSel_.apage, pb = readSel_.fpage;
+        if (pa > pb) std::swap(pa, pb);
+        for (int p = pa; p <= pb; p++) {
+            std::vector<DRect> part;
+            if (ReadSelPdfRects(p, part))
+                rects.insert(rects.end(), part.begin(), part.end());
+        }
+    } else {
+        ReadSelDocRects(rects);
+    }
+    if (rects.empty()) return;
+    auto& p = c.palette();
+    Color sel = p.accent;
+    sel.a = 0.26f;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (auto& r : rects) {
+        c.FillRect(r.x, r.y, r.w, r.h, sel);
+        x0 = std::min(x0, r.x); y0 = std::min(y0, r.y);
+        x1 = std::max(x1, r.x + r.w); y1 = std::max(y1, r.y + r.h);
+    }
+    const float viewW = c.widthDip(), viewH = c.heightDip();
+    const wchar_t* labels[4] = { L"高亮", L"评论", L"复制", L"关闭" };
+    const int actions[4] = { READ_ACT_HIGHLIGHT, READ_ACT_COMMENT, READ_ACT_COPY, READ_ACT_CLOSE };
+    const float padX = 8.0f, padY = 5.0f, btnW = 52.0f, btnH = 32.0f, gap = 4.0f;
+    float barW = padX * 2.0f + 4.0f * btnW + 3.0f * gap;
+    float barH = padY * 2.0f + btnH;
+    float bx = std::clamp((x0 + x1) * 0.5f - barW * 0.5f, 8.0f, std::max(8.0f, viewW - barW - 8.0f));
+    float by = y1 + 10.0f;
+    if (by + barH > viewH - 8.0f) by = std::max(8.0f, y0 - barH - 10.0f);
+    readBarRect_ = { bx, by, barW, barH };
+    c.FillRect(bx + 1.0f, by + 3.0f, barW, barH, HexColor(L"#000000", 0.16f));
+    c.FillRect(bx, by, barW, barH, p.surface);
+    c.FillRect(bx, by, barW, 1.0f, p.border);
+    c.FillRect(bx, by + barH - 1.0f, barW, 1.0f, p.border);
+    float cx = bx + padX, cy = by + padY;
+    for (int i = 0; i < 4; i++) {
+        DRect r{ cx, cy, btnW, btnH };
+        Color fill = (i == 0) ? p.accent : p.surfaceAlt;
+        c.FillRect(r.x, r.y, r.w, r.h, fill);
+        c.DrawText(labels[i], r.x, r.y, r.w, r.h, 12.0f,
+                   (i == 0) ? Color(1, 1, 1, 1) : p.fg, i == 0, false,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        readBarButtons_.push_back({ r, actions[i] });
+        cx += btnW + gap;
     }
 }
 
@@ -2473,7 +2998,20 @@ void DocView::FinishTextHighlight() {
     if (GetCapture() == hwnd_) ReleaseCapture();
     if (!textHighlightPending_.empty()) {
         InkPushUndo();
-        textHighlights_.insert(textHighlights_.end(), textHighlightPending_.begin(), textHighlightPending_.end());
+        for (auto& h : textHighlightPending_) {
+            h.id = nextHighlightId_++;
+            if (layout_ && h.block >= 0 && h.block < (int)doc_->blocks.size()) {
+                for (auto& item : layout_->items) {
+                    if (item.block != &doc_->blocks[(size_t)h.block] || !item.main.layout) continue;
+                    int len = (int)item.main.text.size();
+                    int start = std::clamp(h.start, 0, len);
+                    int count = std::clamp(h.length, 0, len - start);
+                    if (count > 0) h.quote = item.main.text.substr((size_t)start, (size_t)count);
+                    break;
+                }
+            }
+            textHighlights_.push_back(std::move(h));
+        }
         textHighlightPending_.clear();
         MarkNotesDirty();
     }
@@ -3090,6 +3628,26 @@ void DocView::OnMouseDown(int px, int py, bool ctrl) {
         EndMiddlePan();
         return;
     }
+    if (!exporting_ && !commentIcons_.empty()) {
+        bool overBar = inkMode_ && (inkBarRect_.Contains(x, y) || inkSelectionBarRect_.Contains(x, y) ||
+                                    inkMorePanel_.Contains(x, y));
+        if (!overBar) {
+            for (auto& icon : commentIcons_) {
+                if (icon.rect.Contains(x, y)) {
+                    InkOpenComment(icon.kind, icon.id, x, y);
+                    return;
+                }
+            }
+        }
+    }
+    if (readBarRect_.Contains(x, y)) {
+        for (auto& b : readBarButtons_) {
+            if (b.rect.Contains(x, y)) {
+                ReadSelAction(b.action);
+                return;
+            }
+        }
+    }
     if (inkMode_) {
         if (inkEdit_) InkCommitText();
         bool gridTabStrip = false;
@@ -3112,7 +3670,19 @@ void DocView::OnMouseDown(int px, int py, bool ctrl) {
                 return;
             }
             if (inkTool_ == INK_TOOL_SELECT) {
-                if (!inkSelection_.empty()) {
+                InkItemRef dblRef;
+                bool hitText = InkHitItem(x, y, dblRef) && dblRef.kind == 2;
+                ULONGLONG nowTick = GetTickCount64();
+                if (hitText && inkLastClickKind_ == 2 && dblRef.index == inkLastClickIndex_ &&
+                    nowTick - inkLastClickTick_ <= 700 &&
+                    std::abs(x - inkLastClickPos_.x) <= 8 &&
+                    std::abs(y - inkLastClickPos_.y) <= 8) {
+                    inkLastClickTick_ = 0;
+                    inkLastClickKind_ = -1;
+                    inkLastClickIndex_ = -1;
+                    if (InkOpenTextEditorAt(dblRef.index, x, y)) return;
+                }
+                if (!inkSelection_.empty() && SelectionHasVector()) {
                     float x0, y0, x1, y1;
                     InkSelectionBounds(x0, y0, x1, y1);
                     float sx0, sy0, sx1, sy1;
@@ -3137,6 +3707,16 @@ void DocView::OnMouseDown(int px, int py, bool ctrl) {
                         InkSelectBeginDrag(x, y, 1);
                         return;
                     }
+                }
+                if (hitText) {
+                    inkLastClickTick_ = nowTick;
+                    inkLastClickPos_ = { x, y };
+                    inkLastClickKind_ = 2;
+                    inkLastClickIndex_ = dblRef.index;
+                } else {
+                    inkLastClickTick_ = 0;
+                    inkLastClickKind_ = -1;
+                    inkLastClickIndex_ = -1;
                 }
                 bool add = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 inkLassoing_ = true;
@@ -3370,11 +3950,33 @@ void DocView::OnMouseDown(int px, int py, bool ctrl) {
                 return;
             }
         }
+        ReadSelBegin(x, y);
+        if (!readSel_.active) {
+            ReadSelClear();
+            InvalidateAll();
+        }
+        return;
     }
+    if (m == Mode::Pdf && doc_ && pdf_) {
+        ReadSelBegin(x, y);
+        if (!readSel_.active) {
+            ReadSelClear();
+            InvalidateAll();
+        }
+        return;
+    }
+    ReadSelClear();
     (void)ctrl;
 }
 
 void DocView::OnMouseUp(int px, int py) {
+    if (readSel_.dragging) {
+        float scale = GetDpiForWindow(hwnd_) / 96.0f;
+        ReadSelUpdate(px / scale, py / scale);
+        ReadSelFinish();
+        mouseDown_ = false;
+        return;
+    }
     if (inkLassoing_) {
         bool moved = inkLassoMoved_;
         bool add = inkLassoAdd_;
@@ -3434,9 +4036,25 @@ void DocView::OnMouseMove(int px, int py) {
     float x = px / scale, y = py / scale;
     TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
     TrackMouseEvent(&tme);
+    {
+        int hk = 0, hid = 0;
+        for (auto& icon : commentIcons_) {
+            if (icon.rect.Contains(x, y)) { hk = icon.kind; hid = icon.id; break; }
+        }
+        if (hk != hoverCommentKind_ || hid != hoverCommentId_) {
+            hoverCommentKind_ = hk;
+            hoverCommentId_ = hid;
+            InvalidateAll();
+        }
+    }
     if (middlePan_) {
         UpdateMiddlePan(px, py);
         SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return;
+    }
+    if (!inkMode_ && readSel_.dragging) {
+        ReadSelUpdate(x, y);
+        SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
         return;
     }
     if (inkMode_) {
@@ -3493,7 +4111,7 @@ void DocView::OnMouseMove(int px, int py) {
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         } else if (inkTool_ == INK_TOOL_SELECT) {
             HCURSOR cur = LoadCursorW(nullptr, IDC_ARROW);
-            if (!inkSelection_.empty()) {
+            if (!inkSelection_.empty() && SelectionHasVector()) {
                 float x0, y0, x1, y1;
                 InkSelectionBounds(x0, y0, x1, y1);
                 float sx0, sy0, sx1, sy1;
@@ -3661,6 +4279,7 @@ void DocView::OnMouseMove(int px, int py) {
 
 void DocView::OnMouseWheel(int delta, bool ctrl, bool shift, float x, float y) {
     if (inkEdit_) InkCommitText();
+    if (readSel_.active || readSel_.dragging) ReadSelClear();
     if (middlePan_) EndMiddlePan();
     copyHover_.active = false;
     hoverGridColSep_ = hoverGridRowSep_ = -1;
@@ -3720,6 +4339,11 @@ void DocView::OnKeyDown(WPARAM key) {
     // message loop. Only context-local keys remain here.
     if (middlePan_ && key == VK_ESCAPE) {
         EndMiddlePan();
+        return;
+    }
+    if (!inkMode_ && readSel_.active && key == VK_ESCAPE) {
+        ReadSelClear();
+        InvalidateAll();
         return;
     }
     if (inkMode_ && key == VK_ESCAPE) {
@@ -4071,6 +4695,8 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         OnMouseMove(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_MOUSELEAVE:
+        hoverCommentKind_ = 0;
+        hoverCommentId_ = 0;
         hoverJsonRow_ = -1;
         hoverWelcome_ = -1;
         hoverWorkspace_ = -1;
@@ -4096,6 +4722,12 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_INK_CANCEL:
         InkCancelText();
+        return 0;
+    case WM_COMMENT_COMMIT:
+        InkCommitComment();
+        return 0;
+    case WM_COMMENT_CANCEL:
+        InkCancelComment();
         return 0;
     case WM_RBUTTONUP: {
         if (inkMode_) {

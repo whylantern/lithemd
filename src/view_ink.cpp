@@ -29,19 +29,49 @@ bool ShiftHeld() {
 
 LRESULT CALLBACK InkEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                      UINT_PTR, DWORD_PTR) {
+    bool multiline = (GetWindowLongW(hwnd, GWL_STYLE) & ES_MULTILINE) != 0;
     if (msg == WM_KEYDOWN) {
-        if (wp == VK_RETURN) {
-            PostMessageW(GetParent(hwnd), WM_INK_COMMIT, 0, 0);
-            return 0;
-        }
         if (wp == VK_ESCAPE) {
             PostMessageW(GetParent(hwnd), WM_INK_CANCEL, 0, 0);
             return 0;
         }
+        if (wp == VK_RETURN) {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0 ||
+                        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (!multiline || ctrl) {
+                PostMessageW(GetParent(hwnd), WM_INK_COMMIT, 0, 0);
+                return 0;
+            }
+        }
     }
-    if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n' || wp == 27)) return 0;
+    if (msg == WM_CHAR) {
+        if (wp == 27) return 0;
+        if (!multiline && (wp == L'\r' || wp == L'\n')) return 0;
+    }
     if (msg == WM_KILLFOCUS) PostMessageW(GetParent(hwnd), WM_INK_COMMIT, 0, 0);
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, InkEditSubclassProc, 1);
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK CommentEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                          UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_ESCAPE) {
+            PostMessageW(GetParent(hwnd), WM_COMMENT_CANCEL, 0, 0);
+            return 0;
+        }
+        if (wp == VK_RETURN) {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0 ||
+                        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl) {
+                PostMessageW(GetParent(hwnd), WM_COMMENT_COMMIT, 0, 0);
+                return 0;
+            }
+        }
+    }
+    if (msg == WM_CHAR && wp == 27) return 0;
+    if (msg == WM_KILLFOCUS) PostMessageW(GetParent(hwnd), WM_COMMENT_COMMIT, 0, 0);
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, CommentEditSubclassProc, 2);
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
@@ -176,6 +206,12 @@ bool DocView::CanAnnotate() const {
     return doc_ && !previewMode_ && !editor_ && errorMessage_.empty();
 }
 
+bool DocView::AnnotationsVisible() const {
+    if (!settings_) return true;
+    if (settings_->showAnnotations) return true;
+    return inkMode_ && !exporting_;
+}
+
 std::wstring DocView::NotesPath() const {
     if (!doc_ || doc_->path.empty()) return L"";
     std::wstring cfg = (settings_ && !settings_->configPath.empty())
@@ -197,6 +233,11 @@ std::wstring DocView::NotesPath() const {
 
 void DocView::ClearAnnotations() {
     if (inkEdit_) InkCommitText();
+    ReadSelClear();
+    if (commentEdit_) InkCloseCommentEditor();
+    hoverCommentKind_ = 0;
+    hoverCommentId_ = 0;
+    commentIcons_.clear();
     inkLayers_.clear();
     pdfHighlights_.clear();
     textHighlights_.clear();
@@ -278,6 +319,14 @@ bool DocView::SaveNotes(std::wstring* error) {
             n.members.emplace_back(L"size", NoteNumber(t.size));
             n.members.emplace_back(L"rotation", NoteNumber(t.rotation));
             n.members.emplace_back(L"group", NoteInt(t.group));
+            if (t.width > 0.001f) n.members.emplace_back(L"width", NoteNumber(t.width));
+            if (!t.font.empty()) n.members.emplace_back(L"font", NoteString(t.font));
+            if (t.bold) n.members.emplace_back(L"bold", NoteBool(true));
+            if (t.italic) n.members.emplace_back(L"italic", NoteBool(true));
+            if (t.underline) n.members.emplace_back(L"underline", NoteBool(true));
+            if (t.align) n.members.emplace_back(L"align", NoteInt(t.align));
+            if (t.bgAlpha > 0.001f) n.members.emplace_back(L"bgAlpha", NoteNumber(t.bgAlpha));
+            if (t.border) n.members.emplace_back(L"border", NoteBool(true));
             texts.items.push_back(std::move(n));
         }
         layerNode.members.emplace_back(L"strokes", strokes);
@@ -294,6 +343,9 @@ bool DocView::SaveNotes(std::wstring* error) {
         for (auto& h : entry.second) {
             JNode item = NoteObject();
             item.members.emplace_back(L"color", NoteColor(h.color));
+            if (h.id > 0) item.members.emplace_back(L"id", NoteInt(h.id));
+            if (!h.quote.empty()) item.members.emplace_back(L"quote", NoteString(h.quote));
+            if (!h.note.empty()) item.members.emplace_back(L"note", NoteString(h.note));
             JNode rects = NoteArray();
             for (auto& r : h.rects) rects.items.push_back(NoteRect(r));
             item.members.emplace_back(L"rects", rects);
@@ -310,6 +362,9 @@ bool DocView::SaveNotes(std::wstring* error) {
         item.members.emplace_back(L"start", NoteInt(h.start));
         item.members.emplace_back(L"length", NoteInt(h.length));
         item.members.emplace_back(L"color", NoteColor(h.color));
+        if (h.id > 0) item.members.emplace_back(L"id", NoteInt(h.id));
+        if (!h.quote.empty()) item.members.emplace_back(L"quote", NoteString(h.quote));
+        if (!h.note.empty()) item.members.emplace_back(L"note", NoteString(h.note));
         textHl.items.push_back(std::move(item));
     }
     root.members.emplace_back(L"textHighlights", std::move(textHl));
@@ -378,7 +433,9 @@ bool DocView::LoadNotes(std::wstring* error) {
 
     inkLayers_.clear();
     pdfHighlights_.clear();
+    textHighlights_.clear();
     inkSelection_.clear();
+    nextHighlightId_ = 1;
     if (auto* layers = root.Get(L"layers"); layers && layers->kind == JKind::Object) {
         for (auto& entry : layers->members) {
             wchar_t* end = nullptr;
@@ -430,6 +487,17 @@ bool DocView::LoadNotes(std::wstring* error) {
                     if (auto* sz = tn.Get(L"size")) ReadNumber(sz, t.size);
                     if (auto* r = tn.Get(L"rotation")) ReadNumber(r, t.rotation);
                     if (auto* g = tn.Get(L"group")) ReadInt(g, t.group);
+                    if (auto* w = tn.Get(L"width")) ReadNumber(w, t.width);
+                    if (auto* f = tn.Get(L"font"); f && f->kind == JKind::String) t.font = f->str;
+                    if (auto* b = tn.Get(L"bold"); b && b->kind == JKind::Bool) t.bold = b->boolean;
+                    if (auto* i = tn.Get(L"italic"); i && i->kind == JKind::Bool) t.italic = i->boolean;
+                    if (auto* u = tn.Get(L"underline"); u && u->kind == JKind::Bool) t.underline = u->boolean;
+                    if (auto* a = tn.Get(L"align")) ReadInt(a, t.align);
+                    if (auto* bg = tn.Get(L"bgAlpha")) ReadNumber(bg, t.bgAlpha);
+                    if (auto* br = tn.Get(L"border"); br && br->kind == JKind::Bool) t.border = br->boolean;
+                    t.align = std::clamp(t.align, 0, 2);
+                    t.width = std::max(0.0f, t.width);
+                    t.bgAlpha = Clampf(t.bgAlpha, 0.0f, 0.6f);
                     if (t.text.empty()) continue;
                     layer.groupSeq = std::max(layer.groupSeq, t.group + 1);
                     layer.texts.push_back(std::move(t));
@@ -448,6 +516,11 @@ bool DocView::LoadNotes(std::wstring* error) {
                 if (hn.kind != JKind::Object) continue;
                 PdfHighlight h;
                 if (auto* color = hn.Get(L"color")) ReadColor(color, h.color);
+                if (auto* id = hn.Get(L"id")) ReadInt(id, h.id);
+                if (auto* q = hn.Get(L"quote"); q && q->kind == JKind::String) h.quote = q->str;
+                if (auto* note = hn.Get(L"note"); note && note->kind == JKind::String) h.note = note->str;
+                if (h.id <= 0) h.id = nextHighlightId_++;
+                nextHighlightId_ = std::max(nextHighlightId_, h.id + 1);
                 if (auto* rects = hn.Get(L"rects"); rects && rects->kind == JKind::Array) {
                     for (auto& rn : rects->items) {
                         DRect r;
@@ -468,6 +541,11 @@ bool DocView::LoadNotes(std::wstring* error) {
             if (auto* s = hn.Get(L"start")) ReadInt(s, h.start);
             if (auto* l = hn.Get(L"length")) ReadInt(l, h.length);
             if (auto* c = hn.Get(L"color")) ReadColor(c, h.color);
+            if (auto* id = hn.Get(L"id")) ReadInt(id, h.id);
+            if (auto* q = hn.Get(L"quote"); q && q->kind == JKind::String) h.quote = q->str;
+            if (auto* note = hn.Get(L"note"); note && note->kind == JKind::String) h.note = note->str;
+            if (h.id <= 0) h.id = nextHighlightId_++;
+            nextHighlightId_ = std::max(nextHighlightId_, h.id + 1);
             if (h.block >= 0 && h.start >= 0 && h.length > 0) textHighlights_.push_back(h);
         }
     }
@@ -570,6 +648,7 @@ void DocView::FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1) {
         if (!merged) lines.push_back({ c.top, c.bottom, c.left, c.right });
     }
     PdfHighlight h;
+    h.id = nextHighlightId_++;
     h.color = CurrentInkColor();
     h.color.a = 0.34f;
     for (auto& line : lines) {
@@ -577,6 +656,16 @@ void DocView::FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1) {
         h.rects.push_back({ line.left, line.top - padY,
                             std::max(0.001f, line.right - line.left),
                             (line.bottom - line.top) + padY * 2 });
+    }
+    for (auto& c : chars) {
+        if (h.rects.empty()) break;
+        float cx = (c.left + c.right) / 2.0f, cy = (c.top + c.bottom) / 2.0f;
+        for (auto& r : h.rects) {
+            if (cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h) {
+                h.quote.push_back(c.ch);
+                break;
+            }
+        }
     }
     if (h.rects.empty()) {
         // No text layer (e.g. scanned PDF): use a freehand highlighter stroke,
@@ -599,6 +688,7 @@ void DocView::FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1) {
         InvalidateAll();
         return;
     }
+    InkPushUndo();
     pdfHighlights_[pdfHighlightPage_].push_back(std::move(h));
     pdfHighlightPath_.clear();
     MarkNotesDirty();
@@ -606,6 +696,7 @@ void DocView::FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1) {
 }
 
 void DocView::PaintPdfHighlights(Canvas& c, int page, float x, float y, float w, float h) {
+    if (!AnnotationsVisible()) return;
     auto it = pdfHighlights_.find(page);
     if (it != pdfHighlights_.end()) {
         for (auto& hl : it->second) {
@@ -655,7 +746,7 @@ bool DocView::InkScreenToContent(float sx, float sy, float& cx, float& cy) const
         cy = (sy - y) / h;
         return true;
     }
-    if (sx < 0 || sy < 0 || sx > PageWidth() || sy > heightDip()) return false;
+    if (sx < 0 || sy < 0 || sx > PageWidth() || sy > ViewHeightDip()) return false;
     cx = sx + scrollX_;
     cy = sy + scrollY_;
     return true;
@@ -702,6 +793,73 @@ std::vector<DocView::InkItemRef> DocView::InkGroupMembers(int group) const {
     return refs;
 }
 
+DocView::TextHighlight* DocView::FindTextHighlight(int id, int* index) {
+    for (int i = 0; i < (int)textHighlights_.size(); i++) {
+        if (textHighlights_[(size_t)i].id == id) {
+            if (index) *index = i;
+            return &textHighlights_[(size_t)i];
+        }
+    }
+    return nullptr;
+}
+
+DocView::PdfHighlight* DocView::FindPdfHighlight(int id, int* page, int* index) {
+    for (auto& entry : pdfHighlights_) {
+        for (int i = 0; i < (int)entry.second.size(); i++) {
+            if (entry.second[(size_t)i].id == id) {
+                if (page) *page = entry.first;
+                if (index) *index = i;
+                return &entry.second[(size_t)i];
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool DocView::SelectionHasVector() const {
+    auto it = inkLayers_.find(InkKey());
+    if (it == inkLayers_.end()) return false;
+    auto& layer = it->second;
+    for (auto& ref : inkSelection_) {
+        if (ref.index < 0) continue;
+        if ((ref.kind == 0 && ref.index < (int)layer.strokes.size()) ||
+            (ref.kind == 1 && ref.index < (int)layer.shapes.size()) ||
+            (ref.kind == 2 && ref.index < (int)layer.texts.size()))
+            return true;
+    }
+    return false;
+}
+
+void DocView::ApplySelectedColor(const Color& color) {
+    if (inkSelection_.empty()) return;
+    auto& layer = Ink();
+    InkPushUndo();
+    for (auto& ref : inkSelection_) {
+        if (ref.kind == 0 && ref.index >= 0 && ref.index < (int)layer.strokes.size()) {
+            layer.strokes[(size_t)ref.index].color = color;
+            layer.strokes[(size_t)ref.index].color.a = 1.0f;
+        } else if (ref.kind == 1 && ref.index >= 0 && ref.index < (int)layer.shapes.size()) {
+            layer.shapes[(size_t)ref.index].color = color;
+            layer.shapes[(size_t)ref.index].color.a = 1.0f;
+        } else if (ref.kind == 2 && ref.index >= 0 && ref.index < (int)layer.texts.size()) {
+            layer.texts[(size_t)ref.index].color = color;
+            layer.texts[(size_t)ref.index].color.a = 1.0f;
+        } else if (ref.kind == 3) {
+            if (auto* h = FindTextHighlight(ref.index)) {
+                h->color = color;
+                h->color.a = 0.34f;
+            }
+        } else if (ref.kind == 4) {
+            if (auto* h = FindPdfHighlight(ref.index)) {
+                h->color = color;
+                h->color.a = 0.34f;
+            }
+        }
+    }
+    MarkNotesDirty();
+    InvalidateAll();
+}
+
 void DocView::InkNormalizeSelection() {
     auto it = inkLayers_.find(InkKey());
     if (it == inkLayers_.end()) {
@@ -720,12 +878,15 @@ void DocView::InkNormalizeSelection() {
             if (r.kind == kind && r.index == index) return;
         normalized.push_back({ kind, index });
     };
-    for (auto& ref : inkSelection_)
-        if (ref.index >= 0 &&
-            ((ref.kind == 0 && ref.index < (int)layer.strokes.size()) ||
-             (ref.kind == 1 && ref.index < (int)layer.shapes.size()) ||
-             (ref.kind == 2 && ref.index < (int)layer.texts.size())))
+    for (auto& ref : inkSelection_) {
+        if (ref.index < 0) continue;
+        if ((ref.kind == 0 && ref.index < (int)layer.strokes.size()) ||
+            (ref.kind == 1 && ref.index < (int)layer.shapes.size()) ||
+            (ref.kind == 2 && ref.index < (int)layer.texts.size()) ||
+            (ref.kind == 3 && FindTextHighlight(ref.index)) ||
+            (ref.kind == 4 && FindPdfHighlight(ref.index)))
             add(ref.kind, ref.index);
+    }
     for (int group : groups) {
         for (int i = 0; i < (int)layer.strokes.size(); i++)
             if (layer.strokes[(size_t)i].group == group) add(0, i);
@@ -769,13 +930,20 @@ void DocView::InkSelectionBounds(float& x0, float& y0, float& x1, float& y1) con
             }
         } else if (ref.kind == 2 && ref.index >= 0 && ref.index < (int)layer.texts.size()) {
             auto& t = layer.texts[(size_t)ref.index];
-            float w = InkTextWidth(t.text, t.size) + 8, h = t.size * 1.5f;
+            float w = 0, h = 0;
+            InkTextBoxSize(t, w, h);
             for (int k = 0; k < 4; k++) {
                 float px = t.at.x + ((k == 0 || k == 3) ? 0 : w);
                 float py = t.at.y + (k < 2 ? 0 : h);
                 float rx = t.at.x + (px - t.at.x) * std::cos(t.rotation) - (py - t.at.y) * std::sin(t.rotation);
                 float ry = t.at.y + (px - t.at.x) * std::sin(t.rotation) + (py - t.at.y) * std::cos(t.rotation);
                 include(rx, ry);
+            }
+        } else if (ref.kind == 3 || ref.kind == 4) {
+            float hx0 = 0, hy0 = 0, hx1 = 0, hy1 = 0;
+            if (HighlightBoundsScreen(ref.kind, ref.index, hx0, hy0, hx1, hy1)) {
+                include(hx0 + scrollX_, hy0 + scrollY_);
+                include(hx1 + scrollX_, hy1 + scrollY_);
             }
         }
     }
@@ -799,8 +967,9 @@ bool DocView::InkHitItem(float sx, float sy, InkItemRef& ref) const {
         InkContentToScreen(t.at.x, t.at.y, tx, ty);
         float px = sx, py = sy;
         if (std::abs(t.rotation) > 0.0001f) rotateBack(px, py, tx, ty, t.rotation);
-        float w = InkTextWidth(t.text, t.size) + 8, h = t.size * 1.5f;
-        if (px >= tx && px <= tx + w && py >= ty && py <= ty + h) {
+        float w = 0, h = 0;
+        InkTextBoxSize(t, w, h);
+        if (px >= tx - 3 && px <= tx + w + 3 && py >= ty - 3 && py <= ty + h + 3) {
             ref = { 2, i };
             return true;
         }
@@ -846,6 +1015,31 @@ bool DocView::InkHitItem(float sx, float sy, InkItemRef& ref) const {
                 return true;
             }
             ax = bx; ay = by;
+        }
+    }
+    // Highlights are selectable as first-class objects after vector items.
+    {
+        std::vector<int> textHits;
+        CollectTextHighlightHits(sx, sy, 0.0f, textHits);
+        for (auto it = textHits.rbegin(); it != textHits.rend(); ++it) {
+            if (*it >= 0 && *it < (int)textHighlights_.size() && textHighlights_[(size_t)*it].id > 0) {
+                ref = { 3, textHighlights_[(size_t)*it].id };
+                return true;
+            }
+        }
+        for (auto& entry : pdfHighlights_) {
+            float px = 0, py = 0, pw = 0, ph = 0;
+            if (!PdfPageRect(entry.first, px, py, pw, ph)) continue;
+            for (int i = (int)entry.second.size() - 1; i >= 0; i--) {
+                auto& h = entry.second[(size_t)i];
+                for (auto& r : h.rects) {
+                    float rx = px + r.x * pw, ry = py + r.y * ph;
+                    if (sx >= rx && sx <= rx + r.w * pw && sy >= ry && sy <= ry + r.h * ph) {
+                        ref = { 4, h.id };
+                        return true;
+                    }
+                }
+            }
         }
     }
     return false;
@@ -943,7 +1137,8 @@ void DocView::InkSelectLasso(bool add) {
         auto& t = layer.texts[(size_t)i];
         float sx = 0, sy = 0;
         InkContentToScreen(t.at.x, t.at.y, sx, sy);
-        float w = InkTextWidth(t.text, t.size) + 8, h = t.size * 1.5f;
+        float w = 0, h = 0;
+        InkTextBoxSize(t, w, h);
         bool all = true;
         for (int k = 0; k < 4 && all; k++) {
             float px = sx + ((k == 0 || k == 3) ? 0 : w);
@@ -1132,7 +1327,10 @@ void DocView::InkApplySelectionTransform(int mode, float dx, float dy, float sca
         } else if (ref.kind == 2 && ref.index >= 0 && ref.index < (int)layer.texts.size()) {
             auto& t = layer.texts[(size_t)ref.index];
             movePoint(t.at);
-            if (mode == 2) t.size *= scale;
+            if (mode == 2) {
+                t.size = Clampf(t.size * scale, 8.0f, 160.0f);
+                if (t.width > 0.0f) t.width = Clampf(t.width * scale, 60.0f, 1440.0f);
+            }
             if (mode == 3) t.rotation = wrapAngle(t.rotation + angle);
         }
     }
@@ -1147,6 +1345,12 @@ void DocView::InkPaintSelection(Canvas& c) {
     InkContentToScreen(x0, y0, sx0, sy0);
     InkContentToScreen(x1, y1, sx1, sy1);
     auto& p = c.palette();
+    if (!SelectionHasVector()) {
+        Color outline = p.accent;
+        outline.a = 0.72f;
+        c.StrokeRect(sx0 - 2, sy0 - 2, sx1 - sx0 + 4, sy1 - sy0 + 4, outline, 1.25f);
+        return;
+    }
     c.StrokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0, p.accent, 1.5f);
     float hs = 5;
     float xs[4] = { sx0, sx1, sx0, sx1 };
@@ -1251,6 +1455,20 @@ void DocView::DeleteInkSelection() {
             layer.shapes.erase(layer.shapes.begin() + ref.index);
         else if (ref.kind == 2 && ref.index >= 0 && ref.index < (int)layer.texts.size())
             layer.texts.erase(layer.texts.begin() + ref.index);
+        else if (ref.kind == 3) {
+            int idx = -1;
+            if (FindTextHighlight(ref.index, &idx) && idx >= 0)
+                textHighlights_.erase(textHighlights_.begin() + idx);
+        } else if (ref.kind == 4) {
+            int page = -1, idx = -1;
+            if (FindPdfHighlight(ref.index, &page, &idx) && page >= 0 && idx >= 0) {
+                auto hit = pdfHighlights_.find(page);
+                if (hit != pdfHighlights_.end()) {
+                    hit->second.erase(hit->second.begin() + idx);
+                    if (hit->second.empty()) pdfHighlights_.erase(hit);
+                }
+            }
+        }
     }
     inkSelection_.clear();
     MarkNotesDirty();
@@ -1577,11 +1795,13 @@ void DocView::InkScaleForZoom(float factor) {
         scaleStrokes(entry.second.strokes);
         scaleShapes(entry.second.shapes);
         scaleTexts(entry.second.texts);
-        for (auto& snapshot : entry.second.undo) {
+        auto scaleSnapshot = [&](InkSnapshot& snapshot) {
             scaleStrokes(snapshot.strokes);
             scaleShapes(snapshot.shapes);
             scaleTexts(snapshot.texts);
-        }
+        };
+        for (auto& snapshot : entry.second.undo) scaleSnapshot(snapshot);
+        for (auto& snapshot : entry.second.redo) scaleSnapshot(snapshot);
     }
     if (!InkImageSpace()) {
         for (auto& p : inkCurrent_.points) scalePoint(p);
@@ -1657,6 +1877,38 @@ float DocView::InkTextWidth(const std::wstring& text, float size) const {
     return std::max(size, w);
 }
 
+void DocView::InkTextBoxSize(const InkText& text, float& w, float& h) const {
+    float fs = std::max(8.0f, text.size);
+    float lineH = fs * 1.38f;
+    float wrapW = text.width > 1.0f ? text.width : 0.0f;
+    auto charW = [fs](wchar_t ch) {
+        return (ch > 0x7F ? 1.0f : 0.56f) * fs;
+    };
+    int lines = 1;
+    float cur = 0.0f, maxLine = 0.0f;
+    for (size_t i = 0; i < text.text.size(); i++) {
+        wchar_t ch = text.text[i];
+        if (ch == L'\r') continue;
+        if (ch == L'\n') {
+            maxLine = std::max(maxLine, cur);
+            cur = 0.0f;
+            lines++;
+            continue;
+        }
+        float cw = charW(ch);
+        float limit = wrapW > 0.0f ? wrapW : 480.0f;
+        if (cur > 0.0f && cur + cw > limit) {
+            maxLine = std::max(maxLine, cur);
+            cur = 0.0f;
+            lines++;
+        }
+        cur += cw;
+    }
+    maxLine = std::max(maxLine, cur);
+    w = wrapW > 0.0f ? wrapW : std::clamp(maxLine + fs * 0.5f, fs * 2.0f, 480.0f);
+    h = std::max(lineH, lines * lineH + fs * 0.25f);
+}
+
 void DocView::InkDrawTextItem(Canvas& c, const InkText& text) {
     if (text.text.empty()) return;
     float sx = 0, sy = 0;
@@ -1664,13 +1916,24 @@ void DocView::InkDrawTextItem(Canvas& c, const InkText& text) {
     Color color = text.color;
     color.a = std::clamp(text.color.a, 0.0f, 1.0f);
     float fs = std::max(8.0f, text.size);
-    float w = InkTextWidth(text.text, fs) + fs * 0.5f;
+    float w = 0, h = 0;
+    InkTextBoxSize(text, w, h);
     bool rotated = std::abs(text.rotation) > 0.0001f;
     if (rotated)
         c.target()->SetTransform(D2D1::Matrix3x2F::Rotation(
             text.rotation * 57.2957795f, D2D1::Point2F(sx, sy)));
-    c.DrawText(text.text, sx, sy, w, fs * 1.7f, fs, color, false, false,
-               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+    if (text.bgAlpha > 0.01f) {
+        Color bg = color;
+        bg.a = Clampf(text.bgAlpha, 0.0f, 0.6f);
+        c.FillRound(sx, sy, w, h, 4.0f, bg);
+    }
+    if (text.border) {
+        Color border = color;
+        border.a = 0.45f;
+        c.StrokeRound(sx, sy, w, h, 4.0f, border, 1.0f);
+    }
+    c.DrawTextBox(text.text, sx, sy, w, h, fs, color, text.bold, text.italic,
+                  text.underline, text.font, text.align, true);
     if (rotated) c.ResetTransform();
 }
 
@@ -1704,9 +1967,8 @@ void DocView::InkDrawShape(Canvas& c, const InkShape& shape) {
 }
 
 void DocView::PaintInk(Canvas& c, bool exportOnly) {
-    if (!inkMode_ || !CanAnnotate()) {
-        if (!exportOnly) return;
-    }
+    if (!exportOnly && !CanAnnotate()) return;
+    if (!AnnotationsVisible()) return;
     auto& layer = Ink();
     if (layer.strokes.empty() && layer.shapes.empty() && layer.texts.empty() &&
         inkCurrent_.points.empty() && !inkShapeDrawing_ && inkSelection_.empty() &&
@@ -1739,7 +2001,7 @@ void DocView::PaintInk(Canvas& c, bool exportOnly) {
     }
     if (inkShapeDrawing_) InkDrawShape(c, inkCurrentShape_);
     if (imageClip) c.PopClip();
-    if (!exportOnly && inkTool_ == INK_TOOL_SELECT) InkPaintSelection(c);
+    if (!exportOnly && inkMode_ && inkTool_ == INK_TOOL_SELECT) InkPaintSelection(c);
     if (!exportOnly && inkLassoing_) InkPaintLasso(c);
     c.PopClip();
 }
@@ -2207,29 +2469,71 @@ void DocView::PaintInkToolbar(Canvas& c) {
     if (inkTool_ == INK_TOOL_SELECT && (!inkSelection_.empty() || inkClipboardValid_)) {
         struct SelSpec {
             int action;
-            const wchar_t* label;
+            std::wstring label;
             bool enabled;
             bool danger;
+            bool active;
         };
         bool hasGroup = false;
-        for (auto& ref : inkSelection_) if (InkGroupOf(ref) != 0) { hasGroup = true; break; }
+        int selVector = 0, selText = 0, selHl = 0;
+        auto& layer = Ink();
+        InkText* firstText = nullptr;
+        for (auto& ref : inkSelection_) {
+            if (InkGroupOf(ref) != 0) hasGroup = true;
+            if (ref.kind == 2 && ref.index >= 0 && ref.index < (int)layer.texts.size()) {
+                selVector++; selText++;
+                if (!firstText) firstText = &layer.texts[(size_t)ref.index];
+            } else if (ref.kind == 0 && ref.index >= 0 && ref.index < (int)layer.strokes.size()) {
+                selVector++;
+            } else if (ref.kind == 1 && ref.index >= 0 && ref.index < (int)layer.shapes.size()) {
+                selVector++;
+            } else if (ref.kind == 3 || ref.kind == 4) {
+                selHl++;
+            }
+        }
         bool hasSel = !inkSelection_.empty();
-        SelSpec specs[] = {
-            { INK_COPY, L"复制", hasSel, false },
-            { INK_PASTE, L"粘贴", inkClipboardValid_, false },
-            { INK_GROUP, L"组合", inkSelection_.size() >= 2, false },
-            { INK_UNGROUP, L"拆组", hasGroup, false },
-            { INK_ROTATE, L"旋转", hasSel, false },
-            { INK_DELETE, L"删除", hasSel, true }
-        };
+        bool onlyText = hasSel && selText > 0 && selVector == selText && selHl == 0;
+        bool onlyHl = hasSel && selHl > 0 && selVector == 0;
+        std::vector<SelSpec> specs;
+        if (onlyText && firstText) {
+            static const std::vector<std::pair<std::wstring, std::wstring>> fontNames = {
+                { L"", L"雅黑" }, { L"Segoe UI", L"Segoe" }, { L"SimSun", L"宋体" },
+                { L"KaiTi", L"楷体" }, { L"Consolas", L"等宽" }
+            };
+            std::wstring fontLabel = L"字体";
+            for (auto& fn : fontNames)
+                if (_wcsicmp(fn.first.c_str(), firstText->font.c_str()) == 0) { fontLabel = fn.second; break; }
+            specs.push_back({ INK_TEXT_SMALLER, L"A-", true, false, false });
+            specs.push_back({ INK_TEXT_BIGGER, L"A+", true, false, false });
+            specs.push_back({ INK_TEXT_BOLD, L"粗", true, false, firstText->bold });
+            specs.push_back({ INK_TEXT_ITALIC, L"斜", true, false, firstText->italic });
+            specs.push_back({ INK_TEXT_UNDERLINE, L"下划", true, false, firstText->underline });
+            specs.push_back({ INK_TEXT_ALIGN, L"对齐", true, false, false });
+            specs.push_back({ INK_TEXT_FONT, fontLabel, true, false, false });
+            specs.push_back({ INK_TEXT_BG, L"底色", true, false, firstText->bgAlpha > 0.01f });
+            specs.push_back({ INK_DELETE, L"删除", true, true, false });
+        } else if (onlyHl) {
+            specs.push_back({ INK_COMMENT, L"评论", true, false, false });
+            specs.push_back({ INK_COPY_QUOTE, L"复制引用", true, false, false });
+            specs.push_back({ INK_DELETE, L"删除", true, true, false });
+        } else {
+            specs.push_back({ INK_COPY, L"复制", hasSel, false, false });
+            specs.push_back({ INK_PASTE, L"粘贴", inkClipboardValid_, false, false });
+            specs.push_back({ INK_GROUP, L"组合", inkSelection_.size() >= 2, false, false });
+            specs.push_back({ INK_UNGROUP, L"拆组", hasGroup, false, false });
+            specs.push_back({ INK_ROTATE, L"旋转", hasSel && selVector > 0, false, false });
+            specs.push_back({ INK_DELETE, L"删除", hasSel, true, false });
+        }
         std::wstring countLabel = L"已选 " + std::to_wstring(inkSelection_.size()) + L" 项";
         float countW = hasSel ? c.MeasureText(countLabel, 12.0f, false, false, 1000.0f, false) : 0.0f;
         const float sPadX = 10.0f, sPadY = 5.0f, sChipH = 34.0f, sGap = 4.0f;
-        float avail = std::max(240.0f, std::min(680.0f, viewW - margin * 2.0f));
-        float fixedW = sPadX * 2.0f + (hasSel ? countW + 12.0f + 1.0f + 10.0f : 0.0f) + 5.0f * sGap;
-        float btnW = 52.0f;
-        if (fixedW + 6.0f * btnW > avail) btnW = std::max(36.0f, (avail - fixedW) / 6.0f);
-        float selW = std::min(fixedW + 6.0f * btnW, std::max(120.0f, viewW - margin * 2.0f));
+        float avail = std::max(240.0f, std::min(720.0f, viewW - margin * 2.0f));
+        float n = (float)specs.size();
+        float fixedW = sPadX * 2.0f + (hasSel ? countW + 12.0f + 1.0f + 10.0f : 0.0f) +
+                       std::max(0.0f, n - 1.0f) * sGap;
+        float btnW = onlyText ? 44.0f : 52.0f;
+        if (fixedW + n * btnW > avail) btnW = std::max(32.0f, (avail - fixedW) / std::max(1.0f, n));
+        float selW = std::min(fixedW + n * btnW, std::max(120.0f, viewW - margin * 2.0f));
         float bx = std::max(margin, (viewW - selW) / 2.0f);
         float by = inkBarRect_.y + inkBarRect_.h + 8.0f;
         float selH = sChipH + sPadY * 2.0f;
@@ -2244,14 +2548,15 @@ void DocView::PaintInkToolbar(Canvas& c) {
             c.FillRect(cx, cy + 8.0f, 1.0f, sChipH - 16.0f, p.paperBorder);
             cx += 1.0f + 10.0f;
         }
-        for (int i = 0; i < 6; i++) {
+        for (auto& spec : specs) {
             InkUiItem it;
             it.kind = 0;
-            it.action = specs[i].action;
-            it.label = specs[i].label;
-            it.enabled = specs[i].enabled;
-            it.danger = specs[i].danger;
-            it.fontSize = 12.0f;
+            it.action = spec.action;
+            it.label = spec.label;
+            it.enabled = spec.enabled;
+            it.danger = spec.danger;
+            it.active = spec.active;
+            it.fontSize = onlyText ? 11.5f : 12.0f;
             it.rect = { cx, cy, btnW, sChipH };
             if (it.enabled) inkButtons_.push_back({ it.rect, it.action });
             paintItem(it);
@@ -2343,6 +2648,8 @@ void DocView::InkAction(int action) {
     CancelInkAutoShape();
     if (action >= INK_COLOR) {
         inkColor_ = std::min(action - INK_COLOR, (int)InkPalette().size() - 1);
+        if (inkTool_ == INK_TOOL_SELECT && !inkSelection_.empty())
+            ApplySelectedColor(InkPalette()[(size_t)inkColor_]);
     } else if (action == INK_MORE) {
         inkMoreOpen_ = !inkMoreOpen_;
     } else if (action == INK_SELECT) {
@@ -2385,6 +2692,15 @@ void DocView::InkAction(int action) {
         }
     } else if (action == INK_DELETE) {
         DeleteInkSelection();
+    } else if (action == INK_COMMENT) {
+        OpenCommentForSelection();
+    } else if (action == INK_COPY_QUOTE) {
+        CopySelectedHighlightQuote();
+    } else if (action == INK_TEXT_SMALLER || action == INK_TEXT_BIGGER ||
+               action == INK_TEXT_BOLD || action == INK_TEXT_ITALIC ||
+               action == INK_TEXT_UNDERLINE || action == INK_TEXT_ALIGN ||
+               action == INK_TEXT_FONT || action == INK_TEXT_BG) {
+        InkApplyTextStyle(action);
     } else if (action == INK_SAVE) {
         if (!CanSaveNotes() || !HasUnsavedNotes()) return;
         std::wstring err;
@@ -2456,6 +2772,9 @@ void DocView::InkBegin(float x, float y) {
     float cx = 0, cy = 0;
     if (!InkScreenToContent(x, y, cx, cy)) return;
     if (inkTool_ == INK_TOOL_TEXT) {
+        InkItemRef hitRef;
+        if (InkHitItem(x, y, hitRef) && hitRef.kind == 2 &&
+            InkOpenTextEditorAt(hitRef.index, x, y)) return;
         InkOpenTextEditor(x, y);
         return;
     }
@@ -2612,8 +2931,8 @@ void DocView::InkEraseAt(float x, float y) {
         auto& t = layer.texts[(size_t)i];
         float sx = 0, sy = 0;
         InkContentToScreen(t.at.x, t.at.y, sx, sy);
-        float w = InkTextWidth(t.text, t.size) + 8;
-        float h = t.size * 1.5f;
+        float w = 0, h = 0;
+        InkTextBoxSize(t, w, h);
         if (x >= sx - radius && x <= sx + w + radius &&
             y >= sy - radius && y <= sy + h + radius) hit(2, i, t.group);
     }
@@ -2716,58 +3035,162 @@ void DocView::InkEnd() {
     InvalidateAll();
 }
 
-void DocView::InkOpenTextEditor(float x, float y) {
+void DocView::InkOpenTextEditor(float x, float y, int editIndex) {
     if (!CanAnnotate()) return;
-    float cx = 0, cy = 0;
-    if (!InkScreenToContent(x, y, cx, cy)) return;
     if (inkEdit_) InkCommitText();
-    inkTextAnchor_ = { cx, cy };
-    inkTextSize_ = Clampf(14.0f + inkWidth_ * 2.0f, 16.0f, 34.0f);
+    InkOpenTextEditorAt(editIndex, x, y);
+}
+
+bool DocView::InkOpenTextEditorAt(int index, float sx, float sy) {
+    if (!CanAnnotate()) return false;
+    if (inkEdit_) InkCommitText();
+    auto& layer = Ink();
+    bool existing = index >= 0 && index < (int)layer.texts.size();
+    if (existing) {
+        inkEditIndex_ = index;
+        inkEditTemplate_ = layer.texts[(size_t)index];
+        if (sx < 0 || sy < 0)
+            InkContentToScreen(inkEditTemplate_.at.x, inkEditTemplate_.at.y, sx, sy);
+        inkTextAnchor_ = inkEditTemplate_.at;
+        inkTextSize_ = inkEditTemplate_.size;
+    } else {
+        float cx = 0, cy = 0;
+        if (!InkScreenToContent(sx, sy, cx, cy)) return false;
+        inkEditIndex_ = -1;
+        inkEditTemplate_ = InkText{};
+        inkEditTemplate_.at = { cx, cy };
+        inkEditTemplate_.size = Clampf(14.0f + inkWidth_ * 2.0f, 16.0f, 34.0f);
+        inkEditTemplate_.color = InkPalette()[(size_t)inkColor_];
+        inkEditTemplate_.color.a = 1.0f;
+        inkEditTemplate_.width = 300.0f;
+        inkTextAnchor_ = { cx, cy };
+        inkTextSize_ = inkEditTemplate_.size;
+    }
 
     UINT dpi = GetDpiForWindow(hwnd_);
     if (!dpi) dpi = 96;
     float sc = dpi / 96.0f;
     RECT rc{};
     GetClientRect(hwnd_, &rc);
-    int w = (int)std::lround(240 * sc);
-    int h = (int)std::lround(30 * sc);
-    int px = (int)std::lround(x * sc);
-    int py = (int)std::lround(y * sc);
+    float editWDip = inkEditTemplate_.width > 1.0f ? inkEditTemplate_.width : 320.0f;
+    editWDip = Clampf(editWDip + 16.0f, 280.0f, 520.0f);
+    float editHDip = 150.0f;
+    int w = (int)std::lround(editWDip * sc);
+    int h = (int)std::lround(editHDip * sc);
+    int px = (int)std::lround(sx * sc);
+    int py = (int)std::lround(sy * sc);
     if (px + w > rc.right - 6) px = std::max(4, (int)rc.right - w - 6);
     if (py + h > rc.bottom - 6) py = std::max(4, (int)rc.bottom - h - 6);
 
     HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd_, GWLP_HINSTANCE);
     inkEdit_ = CreateWindowExW(0, L"EDIT", L"",
-                               WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER,
+                               WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL |
+                               ES_WANTRETURN | WS_VSCROLL | WS_BORDER,
                                px, py, w, h, hwnd_, (HMENU)9001, inst, nullptr);
-    if (!inkEdit_) return;
+    if (!inkEdit_) return false;
 
+    std::wstring family = inkEditTemplate_.font.empty() ? L"Microsoft YaHei UI" : inkEditTemplate_.font;
     inkEditFont_ = CreateFontW(-MulDiv((int)std::lround(inkTextSize_), (int)dpi, 96), 0, 0, 0,
-                               FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                               DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                               inkEditTemplate_.bold ? FW_BOLD : FW_NORMAL,
+                               (BYTE)(inkEditTemplate_.italic ? TRUE : FALSE),
+                               (BYTE)(inkEditTemplate_.underline ? TRUE : FALSE), FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family.c_str());
     if (inkEditFont_) SendMessageW(inkEdit_, WM_SETFONT, (WPARAM)inkEditFont_, TRUE);
-    SendMessageW(inkEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(5, 5));
+    SendMessageW(inkEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(6, 6));
+    if (!inkEditTemplate_.text.empty()) {
+        SetWindowTextW(inkEdit_, inkEditTemplate_.text.c_str());
+        SendMessageW(inkEdit_, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+    }
     SetWindowSubclass(inkEdit_, InkEditSubclassProc, 1, 0);
     SetFocus(inkEdit_);
     InvalidateAll();
+    return true;
 }
 
 void DocView::InkCommitText() {
     if (!inkEdit_) return;
-    wchar_t buffer[4096] = {};
-    int len = (int)SendMessageW(inkEdit_, WM_GETTEXT, (WPARAM)4096, (LPARAM)buffer);
-    std::wstring text(buffer, len > 0 ? (size_t)len : 0);
-    InkCloseTextEditor();
-    if (!text.empty()) {
-        InkPushUndo();
-        InkText item;
-        item.at = inkTextAnchor_;
-        item.text = text;
-        item.color = InkPalette()[(size_t)inkColor_];
-        item.size = inkTextSize_;
-        Ink().texts.push_back(std::move(item));
+    int len = GetWindowTextLengthW(inkEdit_);
+    std::wstring text;
+    if (len > 0) {
+        std::wstring buffer((size_t)len + 1, L'\0');
+        int got = (int)SendMessageW(inkEdit_, WM_GETTEXT, (WPARAM)(len + 1), (LPARAM)buffer.data());
+        text.assign(buffer.data(), got > 0 ? (size_t)got : 0);
     }
+    std::wstring normalized;
+    normalized.reserve(text.size());
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] == L'\r') {
+            if (i + 1 < text.size() && text[i + 1] == L'\n') continue;
+            normalized.push_back(L'\n');
+        } else {
+            normalized.push_back(text[i]);
+        }
+    }
+    text = std::move(normalized);
+    int editIndex = inkEditIndex_;
+    InkText item = inkEditTemplate_;
+    InkCloseTextEditor();
+    auto& layer = Ink();
+    if (editIndex >= 0 && editIndex < (int)layer.texts.size()) {
+        InkPushUndo();
+        if (text.empty()) {
+            layer.texts.erase(layer.texts.begin() + editIndex);
+            inkSelection_.clear();
+        } else {
+            item.text = text;
+            item.at = inkEditTemplate_.at;
+            layer.texts[(size_t)editIndex] = std::move(item);
+        }
+        MarkNotesDirty();
+    } else if (!text.empty()) {
+        InkPushUndo();
+        item.text = text;
+        layer.texts.push_back(std::move(item));
+        MarkNotesDirty();
+    }
+    InvalidateAll();
+}
+
+void DocView::InkApplyTextStyle(int action) {
+    auto& layer = Ink();
+    std::vector<InkText*> texts;
+    for (auto& ref : inkSelection_) {
+        if (ref.kind == 2 && ref.index >= 0 && ref.index < (int)layer.texts.size())
+            texts.push_back(&layer.texts[(size_t)ref.index]);
+    }
+    if (texts.empty()) return;
+    InkText* first = texts[0];
+    InkPushUndo();
+    static const std::vector<std::wstring> fonts = {
+        L"", L"Segoe UI", L"SimSun", L"KaiTi", L"Consolas"
+    };
+    for (InkText* t : texts) {
+        if (action == INK_TEXT_SMALLER) {
+            t->size = std::max(10.0f, t->size - 2.0f);
+        } else if (action == INK_TEXT_BIGGER) {
+            t->size = std::min(96.0f, t->size + 2.0f);
+        } else if (action == INK_TEXT_BOLD) {
+            t->bold = !first->bold;
+        } else if (action == INK_TEXT_ITALIC) {
+            t->italic = !first->italic;
+        } else if (action == INK_TEXT_UNDERLINE) {
+            t->underline = !first->underline;
+        } else if (action == INK_TEXT_ALIGN) {
+            t->align = (first->align + 1) % 3;
+        } else if (action == INK_TEXT_FONT) {
+            size_t idx = 0;
+            for (size_t i = 0; i < fonts.size(); i++) {
+                if (_wcsicmp(fonts[i].c_str(), first->font.c_str()) == 0) { idx = i; break; }
+            }
+            t->font = fonts[(idx + 1) % fonts.size()];
+        } else if (action == INK_TEXT_BG) {
+            bool on = first->bgAlpha > 0.01f;
+            t->bgAlpha = on ? 0.0f : 0.16f;
+            t->border = !on;
+        }
+    }
+    MarkNotesDirty();
     InvalidateAll();
 }
 
@@ -2786,11 +3209,16 @@ void DocView::InkCloseTextEditor() {
         DeleteObject(inkEditFont_);
         inkEditFont_ = nullptr;
     }
+    inkEditIndex_ = -1;
     if (hwnd_ && GetFocus() != hwnd_) SetFocus(hwnd_);
 }
 
 void DocView::SetInkMode(bool on) {
     if (on && !CanAnnotate()) return;
+    if (on) {
+        ReadSelClear();
+        if (commentEdit_) InkCommitComment();
+    }
     if (inkMode_ == on) return;
     if (!on) {
         if (inkEdit_) InkCommitText();
@@ -2827,3 +3255,233 @@ void DocView::RedoInk() {
 }
 
 
+
+void DocView::OpenCommentForSelection() {
+    for (auto& ref : inkSelection_) {
+        if (ref.kind != 3 && ref.kind != 4) continue;
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        if (!HighlightBoundsScreen(ref.kind, ref.index, x0, y0, x1, y1)) continue;
+        InkOpenComment(ref.kind, ref.index, x1, y0);
+        return;
+    }
+}
+
+void DocView::InkOpenComment(int kind, int id, float sx, float sy) {
+    if (!CanAnnotate()) return;
+    if (inkEdit_) InkCommitText();
+    if (commentEdit_) InkCommitComment();
+    std::wstring note, quote;
+    float x0 = sx, y0 = sy, x1 = sx, y1 = sy;
+    if (kind == 3) {
+        TextHighlight* h = FindTextHighlight(id);
+        if (!h) return;
+        note = h->note;
+        quote = h->quote;
+    } else if (kind == 4) {
+        PdfHighlight* h = FindPdfHighlight(id);
+        if (!h) return;
+        note = h->note;
+        quote = h->quote;
+    } else {
+        return;
+    }
+    HighlightBoundsScreen(kind, id, x0, y0, x1, y1);
+    UINT dpi = GetDpiForWindow(hwnd_);
+    if (!dpi) dpi = 96;
+    float sc = dpi / 96.0f;
+    float viewW = ViewWidthDip();
+    float viewH = ViewHeightDip();
+    float wDip = 300.0f, hDip = 124.0f;
+    float pxDip = x1 + 8.0f;
+    if (pxDip + wDip > viewW - 8.0f) pxDip = std::max(8.0f, x0 - wDip - 8.0f);
+    float pyDip = std::clamp(y0 - 6.0f, 8.0f, std::max(8.0f, viewH - hDip - 8.0f));
+    int px = (int)std::lround(pxDip * sc), py = (int)std::lround(pyDip * sc);
+    int w = (int)std::lround(wDip * sc), h = (int)std::lround(hDip * sc);
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    commentEdit_ = CreateWindowExW(exStyle, L"EDIT", note.c_str(),
+                                   WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL |
+                                   ES_WANTRETURN | WS_VSCROLL | WS_BORDER,
+                                   px, py, w, h, hwnd_, (HMENU)9002, inst, nullptr);
+    if (!commentEdit_) return;
+    commentKind_ = kind;
+    commentId_ = id;
+    commentTemplate_ = note;
+    commentEditFont_ = CreateFontW(-MulDiv(13, (int)dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    if (commentEditFont_) SendMessageW(commentEdit_, WM_SETFONT, (WPARAM)commentEditFont_, TRUE);
+    SendMessageW(commentEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+    SendMessageW(commentEdit_, EM_SETCUEBANNER, TRUE, (LPARAM)L"写下评论，Ctrl+Enter 保存，Esc 取消");
+    if (!note.empty()) SendMessageW(commentEdit_, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+    SetWindowSubclass(commentEdit_, CommentEditSubclassProc, 2, 0);
+    SetFocus(commentEdit_);
+    InvalidateAll();
+}
+
+void DocView::InkCommitComment() {
+    if (!commentEdit_) return;
+    int len = GetWindowTextLengthW(commentEdit_);
+    std::wstring text;
+    if (len > 0) {
+        std::wstring buffer((size_t)len + 1, L'\0');
+        int got = (int)SendMessageW(commentEdit_, WM_GETTEXT, (WPARAM)(len + 1), (LPARAM)buffer.data());
+        text.assign(buffer.data(), got > 0 ? (size_t)got : 0);
+    }
+    std::wstring normalized;
+    normalized.reserve(text.size());
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] == L'\r') {
+            if (i + 1 < text.size() && text[i + 1] == L'\n') continue;
+            normalized.push_back(L'\n');
+        } else {
+            normalized.push_back(text[i]);
+        }
+    }
+    text = std::move(normalized);
+    while (!text.empty() && (text.back() == L'\n' || text.back() == L'\r'))
+        text.pop_back();
+    int kind = commentKind_, id = commentId_;
+    InkCloseCommentEditor();
+    if (text == commentTemplate_) return;
+    if (kind == 3) {
+        TextHighlight* h = FindTextHighlight(id);
+        if (!h) return;
+        InkPushUndo();
+        h->note = text;
+    } else if (kind == 4) {
+        PdfHighlight* h = FindPdfHighlight(id);
+        if (!h) return;
+        InkPushUndo();
+        h->note = text;
+    } else {
+        return;
+    }
+    MarkNotesDirty();
+    InvalidateAll();
+}
+
+void DocView::InkCancelComment() {
+    if (!commentEdit_) return;
+    InkCloseCommentEditor();
+    InvalidateAll();
+}
+
+void DocView::InkCloseCommentEditor() {
+    if (commentEdit_) {
+        HWND w = commentEdit_;
+        commentEdit_ = nullptr;
+        DestroyWindow(w);
+    }
+    if (commentEditFont_) {
+        DeleteObject(commentEditFont_);
+        commentEditFont_ = nullptr;
+    }
+    commentKind_ = 0;
+    commentId_ = 0;
+    if (hwnd_ && GetFocus() != hwnd_) SetFocus(hwnd_);
+}
+
+void DocView::PaintComments(Canvas& c) {
+    commentIcons_.clear();
+    if (!doc_ || exporting_ || !AnnotationsVisible()) return;
+    auto& p = c.palette();
+    struct Item {
+        int kind = 0, id = 0;
+        std::wstring note, quote;
+    };
+    std::vector<Item> items;
+    for (auto& h : textHighlights_)
+        if (!h.note.empty()) items.push_back({ 3, h.id, h.note, h.quote });
+    for (auto& entry : pdfHighlights_)
+        for (auto& h : entry.second)
+            if (!h.note.empty()) items.push_back({ 4, h.id, h.note, h.quote });
+    const float viewW = c.widthDip(), viewH = c.heightDip();
+    const float iconSize = 22.0f;
+    for (auto& item : items) {
+        float x0, y0, x1, y1;
+        if (!HighlightBoundsScreen(item.kind, item.id, x0, y0, x1, y1)) continue;
+        if (y1 < -iconSize || y0 > viewH + iconSize) continue;
+        float ix = std::clamp(x1 + 4.0f, 4.0f, std::max(4.0f, viewW - iconSize - 4.0f));
+        float iy = std::clamp(y0 - 4.0f, 4.0f, std::max(4.0f, viewH - iconSize - 4.0f));
+        DRect r{ ix - 2.0f, iy - 2.0f, iconSize + 4.0f, iconSize + 4.0f };
+        bool hover = commentKind_ == item.kind && commentId_ == item.id && commentEdit_ != nullptr;
+        bool active = hoverCommentKind_ == item.kind && hoverCommentId_ == item.id;
+        if (active && !hover) hover = true;
+        Color fill = hover ? p.accent : p.surface;
+        Color border = hover ? p.accent : p.paperBorder;
+        Color ink = hover ? Color(1, 1, 1, 1) : p.accent;
+        float cx = ix + iconSize * 0.5f, cy = iy + iconSize * 0.5f;
+        c.FillCircle(cx + 0.5f, cy + 1.0f, iconSize * 0.5f, HexColor(L"#000000", 0.12f));
+        c.FillCircle(cx, cy, iconSize * 0.5f, fill);
+        c.DrawEllipse(cx, cy, iconSize * 0.5f, iconSize * 0.5f, border, 1.0f);
+        c.DrawLine(cx - 5.0f, cy - 3.0f, cx + 5.0f, cy - 3.0f, ink, 1.5f);
+        c.DrawLine(cx - 5.0f, cy + 0.5f, cx + 5.0f, cy + 0.5f, ink, 1.5f);
+        c.DrawLine(cx - 5.0f, cy + 4.0f, cx + 2.0f, cy + 4.0f, ink, 1.5f);
+        commentIcons_.push_back({ r, item.kind, item.id });
+    }
+    // Hover preview card
+    const Item* hov = nullptr;
+    for (auto& item : items)
+        if (item.kind == hoverCommentKind_ && item.id == hoverCommentId_) { hov = &item; break; }
+    if (!hov || !hoverCommentKind_) return;
+    float x0, y0, x1, y1;
+    if (!HighlightBoundsScreen(hov->kind, hov->id, x0, y0, x1, y1)) return;
+    const float cardW = std::min(300.0f, viewW - 16.0f);
+    const float pad = 10.0f, fontSize = 12.5f, lineH = 18.0f;
+    auto wrap = [&](const std::wstring& text, float maxW, int maxLines) {
+        std::vector<std::wstring> lines;
+        std::wstring cur;
+        for (size_t i = 0; i < text.size(); i++) {
+            wchar_t ch = text[i];
+            if (ch == L'\r') continue;
+            if (ch == L'\n') {
+                lines.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            std::wstring trial = cur;
+            trial.push_back(ch);
+            if (!cur.empty() && c.MeasureText(trial, fontSize, false, false, 1000.0f, false) > maxW) {
+                lines.push_back(cur);
+                cur.clear();
+                if (ch != L' ') cur.push_back(ch);
+            } else {
+                cur = std::move(trial);
+            }
+        }
+        if (!cur.empty()) lines.push_back(cur);
+        if (lines.empty()) lines.push_back(L"");
+        if ((int)lines.size() > maxLines) {
+            lines.resize((size_t)maxLines);
+            lines.back() += L"…";
+        }
+        return lines;
+    };
+    auto quoteLines = hov->quote.empty() ? std::vector<std::wstring>{}
+                                         : wrap(hov->quote, cardW - pad * 2.0f, 2);
+    auto noteLines = wrap(hov->note, cardW - pad * 2.0f, 9);
+    float cardH = pad * 2.0f + (quoteLines.empty() ? 0.0f : (float)quoteLines.size() * lineH + 6.0f) +
+                  (float)noteLines.size() * lineH;
+    float cardX = x1 + 30.0f;
+    if (cardX + cardW > viewW - 8.0f) cardX = std::max(8.0f, x0 - cardW - 12.0f);
+    float cardY = std::clamp(y0 - 6.0f, 8.0f, std::max(8.0f, viewH - cardH - 8.0f));
+    DRect card{ cardX, cardY, cardW, cardH };
+    c.FillRect(card.x + 1.0f, card.y + 3.0f, card.w, card.h, HexColor(L"#000000", 0.16f));
+    c.FillRect(card.x, card.y, card.w, card.h, p.surface);
+    c.FillRect(card.x, card.y, card.w, 1.0f, p.border);
+    c.FillRect(card.x, card.y + card.h - 1.0f, card.w, 1.0f, p.border);
+    c.FillRect(card.x, card.y, 3.0f, card.h, p.accent);
+    float ty = cardY + pad;
+    for (auto& line : quoteLines) {
+        c.DrawText(line, cardX + pad, ty, cardW - pad * 2.0f, lineH, fontSize, p.muted, false, false,
+                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        ty += lineH;
+    }
+    if (!quoteLines.empty()) ty += 6.0f;
+    for (auto& line : noteLines) {
+        c.DrawText(line, cardX + pad, ty, cardW - pad * 2.0f, lineH, fontSize, p.fg, false, false,
+                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        ty += lineH;
+    }
+}

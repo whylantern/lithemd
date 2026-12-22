@@ -134,6 +134,9 @@ public:
                   DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                   bool wrap = true);
+    void DrawTextBox(const std::wstring& text, float x, float y, float w, float h, float size,
+                     const Color& color, bool bold, bool italic, bool underline,
+                     const std::wstring& family, int align, bool wrap);
     void DrawIcon(const std::wstring& glyph, float x, float y, float w, float h, float size, const Color& color);
     float MeasureText(const std::wstring& text, float size, bool bold, bool mono, float maxWidth, bool wrap = false);
     void PushClip(float x, float y, float w, float h);

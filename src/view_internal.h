@@ -4,6 +4,12 @@
 
 constexpr UINT WM_INK_COMMIT = WM_APP + 10;
 constexpr UINT WM_INK_CANCEL = WM_APP + 11;
+constexpr UINT WM_COMMENT_COMMIT = WM_APP + 14;
+constexpr UINT WM_COMMENT_CANCEL = WM_APP + 15;
+constexpr int READ_ACT_HIGHLIGHT = 1;
+constexpr int READ_ACT_COMMENT = 2;
+constexpr int READ_ACT_COPY = 3;
+constexpr int READ_ACT_CLOSE = 4;
 
 enum : int {
     INK_PEN = 1,
@@ -29,6 +35,16 @@ enum : int {
     INK_DELETE,
     INK_SAVE,
     INK_ROTATE,
+    INK_TEXT_SMALLER = 70,
+    INK_TEXT_BIGGER,
+    INK_TEXT_BOLD,
+    INK_TEXT_ITALIC,
+    INK_TEXT_UNDERLINE,
+    INK_TEXT_ALIGN,
+    INK_TEXT_FONT,
+    INK_TEXT_BG,
+    INK_COMMENT,
+    INK_COPY_QUOTE,
     INK_PALETTE = 90,
     INK_COLOR = 100
 };

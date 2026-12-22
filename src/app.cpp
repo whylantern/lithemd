@@ -48,6 +48,7 @@ enum : int {
     CMD_PREVIEW,
     CMD_SOURCE,
     CMD_TOC,
+    CMD_TOGGLE_ANNOTATIONS,
     CMD_THEME,
     CMD_SETTINGS,
     CMD_ZOOM_IN,
@@ -3363,6 +3364,12 @@ private:
             Reload(false, true);
             break;
         case CMD_TOC: ToggleOutline(); break;
+        case CMD_TOGGLE_ANNOTATIONS:
+            settings_.showAnnotations = !settings_.showAnnotations;
+            settings_.Save();
+            ForEachView([this](DocView* v) { v->SetSettings(&settings_); });
+            InvalidateChrome();
+            break;
         case CMD_THEME: ToggleTheme(); break;
         case CMD_SETTINGS:
         case CMD_APP_OPEN_SETTINGS: OpenSettings(); break;
@@ -4564,6 +4571,8 @@ private:
         addRight(CMD_ZOOM_IN, 36, L"+", L"", false, true, 20);
         bool canInk = active_ < 0 || (view && (view->CanAnnotate() || !view->Doc()));
         addRight(CMD_INK, 70, L"画笔", L"\uE70F", canInk && view && view->InkMode(), canInk, 70);
+        addRight(CMD_TOGGLE_ANNOTATIONS, 70, L"标注", L"", settings_.showAnnotations,
+                 active_ >= 0 && view && view->Doc(), 78);
         addRight(CMD_TOC, 70, L"大纲", L"\uE8FD", outlineWanted_,
                  active_ >= 0 && view && view->CanOutline(), 80);
         addRight(CMD_SAVE_NOTES, 70, L"保存", L"\uE74E", false,

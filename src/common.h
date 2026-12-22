@@ -204,6 +204,7 @@ struct Settings {
     // They reference the same inkPresets colors but are selected separately.
     std::vector<int> fullscreenInkPresets;
     bool fullscreenToolbarTop = false;
+    bool showAnnotations = true;
     int fullscreenPenWidth = 3;
     int fullscreenEraserSize = 18;
     bool fullscreenTwoFingerPan = true;
