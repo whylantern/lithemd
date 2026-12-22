@@ -1,14 +1,14 @@
 #pragma once
 #include <windows.h>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include "common.h"
 #include "view.h"
 
-// Pen color window: up to 12 saved presets on the left, HSV palette and
-// transparency on the right, plus exact RGB/hex input. Presets can be pinned
-// to the five main-toolbar slots.
+// Pen color window: an Edge-style preset swatch grid (ordered by color family)
+// on the left, with custom HSV/RGB/hex editing and toolbar pinning on the right.
 class ColorPickerWindow {
 public:
     using ChangedFn = std::function<void()>;
@@ -22,6 +22,16 @@ public:
     HWND hwnd() const { return hwnd_; }
 
 private:
+    enum HoverButton {
+        HoverNone = 0,
+        HoverAdd,
+        HoverReset,
+        HoverDelete,
+        HoverPin,
+        HoverApply,
+        HoverCancel
+    };
+
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
     void Paint();
@@ -42,6 +52,12 @@ private:
     Color Current() const;
     bool ToolbarContains(int index) const;
     int ToolbarCount() const;
+    bool CanAddPreset() const;
+    static int ButtonKey(int button) { return 100 + button; }
+    bool HoverIsOn(int key) const;
+    float HoverLevel(int key) const;
+    void SyncHoverAnim();
+    void AdvanceHoverAnim();
 
     HWND hwnd_ = nullptr;
     HWND owner_ = nullptr;
@@ -63,11 +79,16 @@ private:
     DRect svRect_;
     DRect hueRect_;
     DRect alphaRect_;
-    DRect presetRects_[12];
-    DRect pinRects_[12];
+    DRect presetRects_[Settings::MaxInkPresets];
+    DRect pinToggleRect_;
     DRect newRect_;
     DRect resetRect_;
     DRect deleteRect_;
     DRect applyRect_;
     DRect cancelRect_;
+    int hoverPreset_ = -1;
+    int hoverButton_ = HoverNone;
+    std::map<int, float> hoverFades_;
+    UINT_PTR hoverTimer_ = 0;
+    ULONGLONG hoverLast_ = 0;
 };

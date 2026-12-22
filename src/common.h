@@ -79,6 +79,8 @@ Color ParseColorText(const std::wstring& text, const Color& fallback = Color());
 std::wstring ColorToHex(const Color& color, bool withAlpha = true);
 Color MixColor(const Color& a, const Color& b, float t);
 std::vector<Color> DefaultInkPresets();
+std::vector<int> DefaultInkToolbarSlots();
+std::vector<int> DefaultFullscreenInkSlots();
 
 struct Palette {
     bool dark = false;
@@ -192,8 +194,10 @@ struct Settings {
         Color(0.545f, 0.361f, 0.965f, 1.0f),
         Color(0.063f, 0.725f, 0.506f, 1.0f)
     };
-    // Up to 12 saved pen colors. The five indices in inkToolbarPresets are
-    // shown on the main ink toolbar; the rest stay in the palette window.
+    // Saved pen colors, ordered by hue family (warm → green → blue → violet →
+    // neutral) for an Edge-style swatch grid. The five indices in
+    // inkToolbarPresets are shown on the main ink toolbar.
+    static constexpr int MaxInkPresets = 36;
     std::vector<Color> inkPresets;
     std::vector<int> inkToolbarPresets;
     // Three independent color slots for the desktop full-screen ink toolbar.
@@ -237,6 +241,6 @@ struct Settings {
     void AddWorkspace(const std::wstring& path);
     void ClearWorkspaces();
     void Clamp();
-    // Keep 1..12 saved colors and exactly five valid toolbar slots.
+    // Keep 1..36 saved colors and up to five valid toolbar slots.
     void NormalizeInkPresets();
 };

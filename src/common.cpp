@@ -1295,10 +1295,49 @@ Color MixColor(const Color& a, const Color& b, float t) {
 }
 
 std::vector<Color> DefaultInkPresets() {
+    // Six-column Edge-style palette ordered by color family, then lightness:
+    // warm reds/oranges/yellow, greens/cyans, blues, violets/pinks, neutrals.
+    // Indices 2, 4, 8, 14 and 24 are the default five toolbar swatches.
+    return {
+        HexColor(L"#8F1D21"), HexColor(L"#C62F35"), HexColor(L"#E5484D"),
+        HexColor(L"#F76B5C"), HexColor(L"#F5A524"), HexColor(L"#F2C94C"),
+        HexColor(L"#175B3A"), HexColor(L"#237A4B"), HexColor(L"#30A46C"),
+        HexColor(L"#4CC38A"), HexColor(L"#0E9F8E"), HexColor(L"#0EA5A5"),
+        HexColor(L"#1E3A8A"), HexColor(L"#2B4FBF"), HexColor(L"#3E63DD"),
+        HexColor(L"#4C8DF6"), HexColor(L"#38A8F5"), HexColor(L"#7CC4FA"),
+        HexColor(L"#4C2889"), HexColor(L"#6E3FC2"), HexColor(L"#8E4EC6"),
+        HexColor(L"#C65AD6"), HexColor(L"#E45C9B"), HexColor(L"#F4A1C2"),
+        HexColor(L"#1F2328"), HexColor(L"#40464F"), HexColor(L"#6B7280"),
+        HexColor(L"#9CA3AF"), HexColor(L"#D1D5DB"), HexColor(L"#FFFFFF")
+    };
+}
+
+std::vector<int> DefaultInkToolbarSlots() {
+    return { 2, 4, 8, 14, 24 };
+}
+
+std::vector<int> DefaultFullscreenInkSlots() {
+    return { 2, 4, 8 };
+}
+
+static std::vector<Color> LegacyDefaultInkPresets() {
     return {
         HexColor(L"#E5484D"), HexColor(L"#F5A524"), HexColor(L"#30A46C"),
         HexColor(L"#3E63DD"), HexColor(L"#1F2328")
     };
+}
+
+static bool SamePresetList(const std::vector<Color>& a, const std::vector<Color>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (ColorToHex(a[i], a[i].a < 0.999f) != ColorToHex(b[i], b[i].a < 0.999f))
+            return false;
+    return true;
+}
+
+static int RemapLegacyPresetIndex(int oldIndex) {
+    static const int kMap[5] = { 2, 4, 8, 14, 24 };
+    return (oldIndex >= 0 && oldIndex < 5) ? kMap[oldIndex] : -1;
 }
 
 Color ParseColorText(const std::wstring& text, const Color& fallback) {
@@ -1697,7 +1736,7 @@ void Settings::Clamp() {
         c.a = std::clamp(c.a, 0.0f, 1.0f);
     }
     if (inkPresets.empty()) inkPresets = DefaultInkPresets();
-    if (inkPresets.size() > 12) inkPresets.resize(12);
+    if (inkPresets.size() > (size_t)MaxInkPresets) inkPresets.resize((size_t)MaxInkPresets);
     NormalizeInkPresets();
     if ((int)documentLanguage < (int)DocLanguage::Auto ||
         (int)documentLanguage > (int)DocLanguage::Western) documentLanguage = DocLanguage::Auto;
@@ -1708,13 +1747,14 @@ void Settings::Clamp() {
 
 void Settings::NormalizeInkPresets() {
     if (inkPresets.empty()) inkPresets = DefaultInkPresets();
-    if (inkPresets.size() > 12) inkPresets.resize(12);
+    if (inkPresets.size() > (size_t)MaxInkPresets) inkPresets.resize((size_t)MaxInkPresets);
     for (auto& c : inkPresets) {
         c.r = std::clamp(c.r, 0.0f, 1.0f);
         c.g = std::clamp(c.g, 0.0f, 1.0f);
         c.b = std::clamp(c.b, 0.0f, 1.0f);
         c.a = std::clamp(c.a, 0.0f, 1.0f);
     }
+    bool defaultPalette = SamePresetList(inkPresets, DefaultInkPresets());
     std::vector<int> slots;
     slots.reserve(5);
     auto addUnique = [&](int index) {
@@ -1724,6 +1764,8 @@ void Settings::NormalizeInkPresets() {
     };
     for (int index : inkToolbarPresets) addUnique(index);
     if (slots.empty()) {
+        if (defaultPalette)
+            for (int index : DefaultInkToolbarSlots()) addUnique(index);
         for (int i = 0; i < (int)inkPresets.size() && slots.size() < 5; i++) addUnique(i);
         // A fresh profile starts with five toolbar colors. Once the user
         // explicitly unpins colors, a shorter selection is preserved.
@@ -1739,6 +1781,8 @@ void Settings::NormalizeInkPresets() {
     };
     for (int index : fullscreenInkPresets) addFs(index);
     if (fs.empty()) {
+        if (defaultPalette)
+            for (int index : DefaultFullscreenInkSlots()) addFs(index);
         for (int i = 0; i < (int)inkPresets.size() && fs.size() < 3; i++) addFs(i);
     }
     for (int i = 0; fs.size() < 3 && !inkPresets.empty(); i = (i + 1) % (int)inkPresets.size())
@@ -1830,7 +1874,7 @@ Settings Settings::Load() {
                         if (item.kind != JKind::String) continue;
                         Color color = ParseColorText(item.str, Color(0, 0, 0, 0));
                         if (color.a > 0) s.inkPresets.push_back(color);
-                        if (s.inkPresets.size() >= 12) break;
+                        if (s.inkPresets.size() >= (size_t)Settings::MaxInkPresets) break;
                     }
                     presetsLoaded = true;
                 }
@@ -1954,10 +1998,31 @@ Settings Settings::Load() {
             }
         }
     }
+    if (presetsLoaded && SamePresetList(s.inkPresets, LegacyDefaultInkPresets())) {
+        // Upgrade the old five-color default to the ordered 30-color Edge-style
+        // palette while preserving which legacy colors the user had pinned.
+        s.inkPresets = DefaultInkPresets();
+        std::vector<int> toolbar;
+        for (int old : s.inkToolbarPresets) {
+            int mapped = RemapLegacyPresetIndex(old);
+            if (mapped >= 0 && std::find(toolbar.begin(), toolbar.end(), mapped) == toolbar.end())
+                toolbar.push_back(mapped);
+        }
+        s.inkToolbarPresets = std::move(toolbar);
+        std::vector<int> fullscreen;
+        for (int old : s.fullscreenInkPresets) {
+            int mapped = RemapLegacyPresetIndex(old);
+            if (mapped >= 0 && std::find(fullscreen.begin(), fullscreen.end(), mapped) == fullscreen.end())
+                fullscreen.push_back(mapped);
+        }
+        s.fullscreenInkPresets = std::move(fullscreen);
+    }
     if (!presetsLoaded && hadCustomColors) {
         s.inkPresets = DefaultInkPresets();
         s.inkPresets.push_back(s.customColors[0]);
         s.inkPresets.push_back(s.customColors[1]);
+        s.inkToolbarPresets = DefaultInkToolbarSlots();
+        s.fullscreenInkPresets = DefaultFullscreenInkSlots();
     }
     if (s.tutorialState.find(L"lithemd.getStarted") == s.tutorialState.end() &&
         legacyTutorialDone >= 0) {

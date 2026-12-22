@@ -2132,11 +2132,14 @@ void DocView::PaintInkToolbar(Canvas& c) {
             c.DrawLine(r.x + 6.0f, cy, r.x + r.w - 6.0f, cy, stroke, th);
             return;
         }
-        bool hover = it.enabled && inkHover_ == it.action;
+        float hoverAmount = it.enabled ? HoverLevel(it.action) : 0.0f;
+        bool hover = hoverAmount > 0.01f;
+        Color hoverBg = p.hover;
+        hoverBg.a *= hoverAmount;
         if (it.kind == 1) {
             float cx = r.x + r.w / 2.0f;
             float cy = r.y + r.h / 2.0f;
-            if (hover) c.FillCircle(cx, cy, 14.0f, p.hover);
+            if (hover) c.FillCircle(cx, cy, 14.0f, hoverBg);
             if (it.active) {
                 c.FillCircle(cx, cy, 12.0f, p.accentSoft);
                 c.DrawEllipse(cx, cy, 11.0f, 11.0f, p.accent, 2.0f);
@@ -2157,7 +2160,7 @@ void DocView::PaintInkToolbar(Canvas& c) {
             c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f, p.accent);
             if (hover)
                 c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f,
-                            Color(1.0f, 1.0f, 1.0f, 0.14f));
+                            Color(1.0f, 1.0f, 1.0f, 0.14f * hoverAmount));
             c.DrawText(it.label, r.x, r.y, r.w, r.h, it.fontSize, Color(1, 1, 1, 1),
                        true, false, DWRITE_TEXT_ALIGNMENT_CENTER,
                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
@@ -2165,11 +2168,14 @@ void DocView::PaintInkToolbar(Canvas& c) {
         }
         if (it.enabled && it.active)
             c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f, p.accentSoft);
-        else if (hover)
-            c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f,
-                        it.danger ? p.dangerSoft : p.hover);
-        Color fg = !it.enabled ? p.muted
-                               : (it.active ? p.accent : (it.danger && hover ? p.danger : p.fg));
+        else if (hover) {
+            Color target = it.danger ? p.dangerSoft : p.hover;
+            target.a *= hoverAmount;
+            c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f, target);
+        }
+        Color fg = !it.enabled ? p.muted : (it.active ? p.accent : p.fg);
+        if (it.enabled && !it.active && it.danger && hover)
+            fg = MixColor(fg, p.danger, hoverAmount);
         if (!it.enabled) fg.a = 0.42f;
         if (it.vertical) {
             float ix = r.x + (r.w - 18.0f) / 2.0f;
@@ -2802,6 +2808,7 @@ void DocView::SetInkMode(bool on) {
     inkMorePanel_ = DRect{};
     inkSelectionBarRect_ = DRect{};
     inkHover_ = 0;
+    ClearHoverAnim();
     copyHover_.active = false;
     ClearCopyFeedback();
     SetCursor(LoadCursorW(nullptr, on ? IDC_CROSS : IDC_ARROW));

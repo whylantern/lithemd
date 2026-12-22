@@ -1,6 +1,8 @@
 #include "colorpicker.h"
 #include "render.h"
 #include "i18n.h"
+#include "ui/ui_anim.h"
+#include "ui/ui_tokens.h"
 #include <algorithm>
 #include <cmath>
 #include <windowsx.h>
@@ -8,12 +10,33 @@
 
 namespace {
 
+constexpr float kPickerW = 800.0f;
+constexpr float kPickerH = 520.0f;
+constexpr float kLeftX = 24.0f;
+constexpr float kGridY = 96.0f;
+constexpr int kGridCols = 6;
+constexpr float kCellW = 56.0f;
+constexpr float kCellH = 44.0f;
+constexpr float kDividerX = 376.0f;
+constexpr float kRightX = 392.0f;
+constexpr float kRightW = 384.0f;
+constexpr float kSvY = 164.0f;
+constexpr float kSvH = 164.0f;
+constexpr float kAlphaY = 354.0f;
+constexpr float kFieldLabelY = 376.0f;
+constexpr float kFieldY = 392.0f;
+constexpr float kFieldH = 26.0f;
+
 int ToByte(float v) {
     return (int)std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f);
 }
 
 COLORREF ToRef(const Color& c) {
     return RGB(ToByte(c.r), ToByte(c.g), ToByte(c.b));
+}
+
+float Luminance(const Color& c) {
+    return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
 }
 
 bool ParseHexColor(const std::wstring& text, int& r, int& g, int& b, int& a) {
@@ -144,7 +167,7 @@ bool ColorPickerWindow::Create() {
     UINT dpi = GetDpiForWindow(owner_);
     if (!dpi) dpi = 96;
     float sc = dpi / 96.0f;
-    RECT rc{ 0, 0, (LONG)std::lround(780 * sc), (LONG)std::lround(560 * sc) };
+    RECT rc{ 0, 0, (LONG)std::lround(kPickerW * sc), (LONG)std::lround(kPickerH * sc) };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
     int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
@@ -200,28 +223,24 @@ void ColorPickerWindow::SyncEdits() {
     set(1, std::to_wstring(g_));
     set(2, std::to_wstring(b_));
     set(3, std::to_wstring(a_));
-    set(4, ColorToHex(Current()));
+    set(4, ColorToHex(Current(), a_ < 255));
     updating_ = false;
 }
 
 void ColorPickerWindow::LayoutEdits() {
     if (!hwnd_) return;
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
     UINT dpi = GetDpiForWindow(hwnd_);
     if (!dpi) dpi = 96;
     float sc = dpi / 96.0f;
-    int y = 326;
     for (int i = 0; i < 4; i++) {
-        int x = 410 + i * 54;
-        if (edits_[i]) SetWindowPos(edits_[i], nullptr,
-            (int)std::lround(x * sc), (int)std::lround(y * sc),
-            (int)std::lround(44 * sc), (int)std::lround(24 * sc), SWP_NOZORDER | SWP_NOACTIVATE);
+        int x = (int)std::lround((kRightX + i * 60.0f) * sc);
+        if (edits_[i]) SetWindowPos(edits_[i], nullptr, x, (int)std::lround(kFieldY * sc),
+            (int)std::lround(52.0f * sc), (int)std::lround(kFieldH * sc), SWP_NOZORDER | SWP_NOACTIVATE);
     }
     if (edits_[4])
-        SetWindowPos(edits_[4], nullptr, (int)std::lround(410 * sc),
-                     (int)std::lround(382 * sc), (int)std::lround(170 * sc),
-                     (int)std::lround(25 * sc), SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(edits_[4], nullptr, (int)std::lround((kRightX + 244.0f) * sc),
+                     (int)std::lround(kFieldY * sc), (int)std::lround(140.0f * sc),
+                     (int)std::lround(kFieldH * sc), SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void ColorPickerWindow::SetChannel(int channel, int value) {
@@ -259,6 +278,67 @@ int ColorPickerWindow::ToolbarCount() const {
     return (int)settings_->inkToolbarPresets.size();
 }
 
+bool ColorPickerWindow::CanAddPreset() const {
+    if (!settings_) return true;
+    return settings_->inkPresets.size() < (size_t)Settings::MaxInkPresets;
+}
+
+bool ColorPickerWindow::HoverIsOn(int key) const {
+    if (key < 100) return hoverPreset_ == key;
+    return hoverButton_ == key - 100;
+}
+
+float ColorPickerWindow::HoverLevel(int key) const {
+    if (lithemd::ui::anim::ReducedMotion()) return HoverIsOn(key) ? 1.0f : 0.0f;
+    auto it = hoverFades_.find(key);
+    return it == hoverFades_.end() ? 0.0f : it->second;
+}
+
+void ColorPickerWindow::SyncHoverAnim() {
+    if (lithemd::ui::anim::ReducedMotion()) {
+        hoverFades_.clear();
+        if (hoverTimer_ && hwnd_) {
+            KillTimer(hwnd_, 1);
+            hoverTimer_ = 0;
+        }
+        return;
+    }
+    if (hoverPreset_ >= 0) hoverFades_.try_emplace(hoverPreset_, 0.0f);
+    if (hoverButton_ != HoverNone) hoverFades_.try_emplace(ButtonKey(hoverButton_), 0.0f);
+    if (!hoverFades_.empty() && !hoverTimer_ && hwnd_) {
+        hoverLast_ = GetTickCount64();
+        hoverTimer_ = SetTimer(hwnd_, 1, 15, nullptr);
+    }
+}
+
+void ColorPickerWindow::AdvanceHoverAnim() {
+    if (!hoverTimer_ || !hwnd_) return;
+    ULONGLONG now = GetTickCount64();
+    float dt = std::min(0.05f, (now - hoverLast_) / 1000.0f);
+    hoverLast_ = now;
+    bool busy = false;
+    for (auto it = hoverFades_.begin(); it != hoverFades_.end();) {
+        float target = HoverIsOn(it->first) ? 1.0f : 0.0f;
+        it->second = lithemd::ui::anim::Approach(
+            it->second, target, dt, lithemd::ui::tokens::MotionHoverMs);
+        if (std::abs(it->second - target) < 0.01f) {
+            it->second = target;
+            if (target <= 0.0f) {
+                it = hoverFades_.erase(it);
+                continue;
+            }
+        } else {
+            busy = true;
+        }
+        ++it;
+    }
+    if (!busy) {
+        KillTimer(hwnd_, 1);
+        hoverTimer_ = 0;
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void ColorPickerWindow::SelectPreset(int index) {
     if (!settings_ || index < 0 || index >= (int)settings_->inkPresets.size()) return;
     presetIndex_ = index;
@@ -270,7 +350,7 @@ void ColorPickerWindow::SelectPreset(int index) {
 }
 
 void ColorPickerWindow::NewPreset() {
-    if (!settings_ || settings_->inkPresets.size() >= 12) return;
+    if (!settings_ || !CanAddPreset()) return;
     // Add immediately so the new palette entry is visible even if the user
     // then edits it or closes the window. Applying updates this entry.
     settings_->inkPresets.push_back(Current());
@@ -312,21 +392,24 @@ void ColorPickerWindow::DeletePreset() {
 void ColorPickerWindow::ResetPresets() {
     if (!settings_) return;
     settings_->inkPresets = DefaultInkPresets();
+    settings_->inkToolbarPresets = DefaultInkToolbarSlots();
+    settings_->fullscreenInkPresets = DefaultFullscreenInkSlots();
     settings_->NormalizeInkPresets();
     settings_->Save();
-    presetIndex_ = 0;
-    Color color = settings_->inkPresets[0];
+    presetIndex_ = settings_->inkPresets.size() > 2 ? 2 : 0;
+    Color color = settings_->inkPresets[(size_t)presetIndex_];
     r_ = ToByte(color.r); g_ = ToByte(color.g); b_ = ToByte(color.b); a_ = ToByte(color.a);
     UpdateHsvFromRgb();
     SyncEdits();
     if (onChanged_) onChanged_();
-    if (onApplied_) onApplied_(0);
+    if (onApplied_) onApplied_(presetIndex_);
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void ColorPickerWindow::ReplacePreset(int index) {
     if (!settings_ || index < 0 || index >= (int)settings_->inkPresets.size()) return;
     settings_->inkPresets[(size_t)index] = Current();
+    presetIndex_ = index;
     settings_->Save();
     if (onChanged_) onChanged_();
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -382,140 +465,236 @@ void ColorPickerWindow::Paint() {
     if (!c.Begin(hwnd_, Palette::Get(settings_ ? settings_->theme : L"blue"))) return;
     c.SetTranslateUi(true);
     auto& p = c.palette();
-    float w = c.widthDip(), h = c.heightDip();
+    const float w = c.widthDip(), h = c.heightDip();
     c.FillRect(0, 0, w, h, p.bg);
-    c.DrawText(L"调色盘", 18, 12, w - 36, 26, 17, p.fg, true, false,
+
+    c.DrawText(L"调色盘", kLeftX, 14, 220, 28, 17, p.fg, true, false,
                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
 
-    c.DrawText(L"预设颜色", 18, 48, 200, 20, 11.5f, p.muted, false, false,
-               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
     const auto& presets = settings_ ? settings_->inkPresets : DefaultInkPresets();
-    int count = std::min(12, (int)presets.size());
-    for (int i = 0; i < 12; i++) {
-        int col = i % 3, row = i / 3;
-        DRect r{ 18.0f + col * 78.0f, 74.0f + row * 62.0f, 72, 56 };
-        presetRects_[i] = r;
-        pinRects_[i] = { r.x + r.w - 18, r.y + 4, 16, 16 };
-        if (i >= count) continue;
-        bool selected = presetIndex_ == i;
-        c.FillRound(r.x, r.y, r.w, r.h, 7, selected ? p.accentSoft : p.surface);
-        c.StrokeRound(r.x, r.y, r.w, r.h, 7, selected ? p.accent : p.border);
-        Color color = presets[(size_t)i];
-        c.FillCircle(r.x + 22, r.y + 28, 12, color);
-        c.StrokeRound(pinRects_[i].x, pinRects_[i].y, 16, 16, 4,
-                      ToolbarContains(i) ? p.accent : p.border);
-        if (ToolbarContains(i))
-            c.DrawText(L"✓", pinRects_[i].x, pinRects_[i].y - 1, 16, 16, 10, p.accent, true, false,
-                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        c.DrawText(std::to_wstring(i + 1), r.x + 40, r.y + 18, 24, 20, 11, p.muted, false, false,
-                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    int count = std::min(Settings::MaxInkPresets, (int)presets.size());
+
+    // ---- left: Edge-style circular preset swatches ----
+    c.DrawText(L"预设颜色", kLeftX, 62, 140, 18, 11.5f, p.fg, true, false,
+               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    if (hoverPreset_ >= 0 && hoverPreset_ < count) {
+        c.DrawText(ColorToHex(presets[(size_t)hoverPreset_]), 220, 62, 140, 18, 10.5f, p.muted,
+                   false, true, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    } else {
+        c.DrawText(std::to_wstring(count) + L" 色 · 按色系排列", 180, 62, 180, 18, 10.5f,
+                   p.muted, false, false, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
     }
-
-    newRect_ = { 18, 334, 120, 32 };
-    bool canNew = !settings_ || settings_->inkPresets.size() < 12;
-    c.FillRound(newRect_.x, newRect_.y, newRect_.w, newRect_.h, 7, p.surface);
-    c.StrokeRound(newRect_.x, newRect_.y, newRect_.w, newRect_.h, 7, canNew ? p.accent : p.border);
-    c.DrawText(L"新建", newRect_.x, newRect_.y, newRect_.w, newRect_.h, 12,
-               canNew ? p.fg : p.muted, false, false,
-               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    resetRect_ = { 146, 334, 120, 32 };
-    c.FillRound(resetRect_.x, resetRect_.y, resetRect_.w, resetRect_.h, 7, p.surface);
-    c.StrokeRound(resetRect_.x, resetRect_.y, resetRect_.w, resetRect_.h, 7, p.border);
-    c.DrawText(L"恢复默认", resetRect_.x, resetRect_.y, resetRect_.w, resetRect_.h, 12,
-               p.fg, false, false, DWRITE_TEXT_ALIGNMENT_CENTER,
-               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    deleteRect_ = { 18, 372, 120, 32 };
-    bool canDelete = settings_ && settings_->inkPresets.size() > 1 &&
-                     presetIndex_ >= 0 && presetIndex_ < (int)settings_->inkPresets.size();
-    c.FillRound(deleteRect_.x, deleteRect_.y, deleteRect_.w, deleteRect_.h, 7, p.surface);
-    c.StrokeRound(deleteRect_.x, deleteRect_.y, deleteRect_.w, deleteRect_.h, 7,
-                  canDelete ? p.border : p.muted);
-    c.DrawText(L"删除", deleteRect_.x, deleteRect_.y, deleteRect_.w, deleteRect_.h, 12,
-               canDelete ? p.fg : p.muted, false, false,
-               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    int presetCount = settings_ ? (int)settings_->inkPresets.size() : (int)DefaultInkPresets().size();
-    c.DrawText(L"备选 " + std::to_wstring(presetCount) + L"/12  ·  主栏 " +
-                   std::to_wstring(ToolbarCount()) + L"/5",
-               150, 378, 250, 18, 10.5f, p.muted, false, false,
-               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
-
-    // Saturation/value square.
-    svRect_ = { 280, 74, 220, 180 };
-    for (int yy = 0; yy < 45; yy++) {
-        float v = 1.0f - yy / 44.0f;
-        for (int xx = 0; xx < 55; xx++) {
-            float s = xx / 54.0f;
-            c.FillRect(svRect_.x + xx * 4, svRect_.y + yy * 4, 4, 4,
-                       HsvToColor(hue_, s, v, 255));
+    for (int i = 0; i < Settings::MaxInkPresets; i++) {
+        int col = i % kGridCols, row = i / kGridCols;
+        DRect cell{ kLeftX + col * kCellW, kGridY + row * kCellH, kCellW, kCellH };
+        presetRects_[i] = cell;
+        if (i >= count) continue;
+        float cx = cell.x + cell.w * 0.5f;
+        float cy = cell.y + cell.h * 0.5f;
+        bool selected = presetIndex_ == i;
+        float hv = HoverLevel(i);
+        if (selected) {
+            c.FillCircle(cx, cy, 19.0f, p.accentSoft);
+            c.DrawEllipse(cx, cy, 17.5f, 17.5f, p.accent, 2.0f);
+        } else if (hv > 0.01f) {
+            Color halo = p.hover;
+            halo.a *= hv;
+            c.FillCircle(cx, cy, 19.0f, halo);
+        }
+        Color color = presets[(size_t)i];
+        // Blend over the window background so alpha presets stay legible.
+        Color shown = color;
+        shown.a = 1.0f;
+        if (color.a < 0.999f)
+            shown = MixColor(p.bg, Color(color.r, color.g, color.b, 1.0f), color.a);
+        c.FillCircle(cx, cy, 14.0f, shown);
+        float lum = Luminance(shown);
+        if (lum > 0.86f) {
+            c.DrawEllipse(cx, cy, 14.0f, 14.0f, p.border, 1.0f);
+        } else if (p.dark && lum < 0.22f) {
+            c.DrawEllipse(cx, cy, 14.0f, 14.0f, Color(1.0f, 1.0f, 1.0f, 0.22f), 1.0f);
+        }
+        if (ToolbarContains(i)) {
+            float bx = cx + 12.5f, by = cy - 12.5f;
+            c.FillCircle(bx, by, 4.5f, p.bg);
+            c.FillCircle(bx, by, 3.0f, p.accent);
         }
     }
-    c.StrokeRound(svRect_.x, svRect_.y, svRect_.w, svRect_.h, 0, p.border);
-    float cx = svRect_.x + sat_ * svRect_.w;
-    float cy = svRect_.y + (1.0f - val_) * svRect_.h;
-    c.FillCircle(cx, cy, 6, Color(1, 1, 1, 1));
-    c.FillCircle(cx, cy, 4, Current());
+
+    auto drawSecondary = [&](const DRect& r, const std::wstring& label, int button,
+                             bool enabled, bool danger) {
+        float hv = enabled ? HoverLevel(ButtonKey(button)) : 0.0f;
+        Color fill = p.surface;
+        if (hv > 0.01f)
+            fill = MixColor(fill, danger ? p.dangerSoft : p.hover, hv);
+        Color stroke = p.border;
+        Color fg = enabled ? p.fg : p.muted;
+        if (!enabled) fg.a = 0.46f;
+        if (enabled && danger && hv > 0.01f)
+            fg = MixColor(p.fg, p.danger, hv);
+        c.FillRound(r.x, r.y, r.w, r.h, lithemd::ui::tokens::RadiusButton, fill);
+        c.StrokeRound(r.x, r.y, r.w, r.h, lithemd::ui::tokens::RadiusButton, stroke);
+        c.DrawText(label, r.x, r.y, r.w, r.h, 11.5f, fg, false, false,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    };
+
+    newRect_ = { kLeftX, 372, 120, 32 };
+    resetRect_ = { kLeftX + 128, 372, 110, 32 };
+    deleteRect_ = { kLeftX + 246, 372, 90, 32 };
+    bool canNew = CanAddPreset();
+    drawSecondary(newRect_, L"添加当前", HoverAdd, canNew, false);
+    drawSecondary(resetRect_, L"恢复默认", HoverReset, true, false);
+    bool canDelete = settings_ && settings_->inkPresets.size() > 1 &&
+                     presetIndex_ >= 0 && presetIndex_ < (int)settings_->inkPresets.size();
+    drawSecondary(deleteRect_, L"删除", HoverDelete, canDelete, true);
+    c.DrawText(L"预设 " + std::to_wstring(count) + L"/" +
+                   std::to_wstring(Settings::MaxInkPresets) + L"　·　主栏 " +
+                   std::to_wstring(ToolbarCount()) + L"/5",
+               kLeftX, 414, 336, 16, 10.5f, p.muted, false, false,
+               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+    c.FillRect(kDividerX, 62, 1, h - 126, p.border);
+
+    // ---- right: selected color and custom editor ----
+    c.DrawText(L"自定义颜色", kRightX, 62, 180, 18, 11.5f, p.fg, true, false,
+               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    previewRect_ = { kRightX, 86, kRightW, 64 };
+    c.FillRound(previewRect_.x, previewRect_.y, previewRect_.w, previewRect_.h,
+                lithemd::ui::tokens::RadiusCard, p.surface);
+    c.StrokeRound(previewRect_.x, previewRect_.y, previewRect_.w, previewRect_.h,
+                  lithemd::ui::tokens::RadiusCard, p.border);
+    DRect swatch{ previewRect_.x + 12, previewRect_.y + 10, 44, 44 };
+    for (int yy = 0; yy < 44; yy += 6) {
+        for (int xx = 0; xx < 44; xx += 6) {
+            if ((xx == 0 || xx >= 36) && (yy == 0 || yy >= 36)) continue;
+            Color q = (((xx / 6) + (yy / 6)) & 1) ? Color(0.82f, 0.82f, 0.82f)
+                                                   : Color(0.95f, 0.95f, 0.95f);
+            float cw = (float)std::min(6, 44 - xx), ch = (float)std::min(6, 44 - yy);
+            c.FillRect(swatch.x + xx, swatch.y + yy, cw, ch, q);
+        }
+    }
+    c.FillRound(swatch.x, swatch.y, swatch.w, swatch.h, 8, Current());
+    c.StrokeRound(swatch.x, swatch.y, swatch.w, swatch.h, 8, p.border);
+    c.DrawText(ColorToHex(Current(), a_ < 255), swatch.x + 58, previewRect_.y + 10, 180, 24, 15,
+               p.fg, true, true, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    std::wstring summary = L"R " + std::to_wstring(r_) + L"　G " + std::to_wstring(g_) +
+                           L"　B " + std::to_wstring(b_) + L"　A " +
+                           std::to_wstring((int)std::lround(a_ * 100.0f / 255.0f)) + L"%";
+    c.DrawText(summary, swatch.x + 58, previewRect_.y + 36, 230, 18, 10.5f, p.muted,
+               false, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+    pinToggleRect_ = { previewRect_.x + previewRect_.w - 104, previewRect_.y + 18, 92, 28 };
+    {
+        bool pinned = ToolbarContains(presetIndex_);
+        float hv = HoverLevel(ButtonKey(HoverPin));
+        Color fill = pinned ? p.accentSoft : p.bg;
+        if (!pinned && hv > 0.01f) fill = MixColor(fill, p.hover, hv);
+        if (pinned && hv > 0.01f) fill = MixColor(fill, p.accentSoft, hv);
+        Color stroke = pinned ? p.accent : p.border;
+        Color fg = pinned ? p.accent : p.fg;
+        c.FillRound(pinToggleRect_.x, pinToggleRect_.y, pinToggleRect_.w, pinToggleRect_.h, 14, fill);
+        c.StrokeRound(pinToggleRect_.x, pinToggleRect_.y, pinToggleRect_.w, pinToggleRect_.h, 14, stroke);
+        const bool toolbarFull = settings_ && settings_->inkToolbarPresets.size() >= 5;
+        const wchar_t* pinLabel = pinned ? L"已固定" : (toolbarFull ? L"替换末位" : L"固定主栏");
+        c.DrawText(pinLabel, pinToggleRect_.x, pinToggleRect_.y,
+                   pinToggleRect_.w, pinToggleRect_.h, 10.5f, fg, pinned, false,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    }
+
+    // Saturation/value field.
+    svRect_ = { kRightX, kSvY, 350, kSvH };
+    for (float yy = 0; yy < svRect_.h; yy += 4.0f) {
+        float v = 1.0f - (yy + 2.0f) / svRect_.h;
+        float ch = std::min(4.0f, svRect_.h - yy);
+        for (float xx = 0; xx < svRect_.w; xx += 4.0f) {
+            float s = (xx + 2.0f) / svRect_.w;
+            float cw = std::min(4.0f, svRect_.w - xx);
+            c.FillRect(svRect_.x + xx, svRect_.y + yy, cw, ch, HsvToColor(hue_, s, v, 255));
+        }
+    }
+    c.StrokeRound(svRect_.x, svRect_.y, svRect_.w, svRect_.h, 6, p.border);
+    float sx = svRect_.x + sat_ * svRect_.w;
+    float sy = svRect_.y + (1.0f - val_) * svRect_.h;
+    c.FillCircle(sx, sy, 8.0f, Color(1, 1, 1, 1));
+    c.DrawEllipse(sx, sy, 8.0f, 8.0f, p.border, 1.0f);
+    c.FillCircle(sx, sy, 5.5f, Current());
 
     // Hue strip.
-    hueRect_ = { 508, 74, 18, 180 };
+    hueRect_ = { kRightX + kRightW - 18, kSvY, 18, kSvH };
     for (int i = 0; i < 60; i++) {
-        int hue = i * 6;
-        c.FillRect(hueRect_.x, hueRect_.y + i * 3, hueRect_.w, 3, HsvToColor(hue, 1, 1, 255));
+        float y0 = hueRect_.y + hueRect_.h * i / 60.0f;
+        float y1 = hueRect_.y + hueRect_.h * (i + 1) / 60.0f;
+        c.FillRect(hueRect_.x, y0, hueRect_.w, y1 - y0 + 0.5f, HsvToColor(i * 6, 1, 1, 255));
     }
-    c.StrokeRound(hueRect_.x, hueRect_.y, hueRect_.w, hueRect_.h, 0, p.border);
+    c.StrokeRound(hueRect_.x, hueRect_.y, hueRect_.w, hueRect_.h, 4, p.border);
     float hy = hueRect_.y + (hue_ / 360.0f) * hueRect_.h;
-    c.FillRect(hueRect_.x - 2, hy - 2, hueRect_.w + 4, 4, Color(1, 1, 1, 1));
+    c.FillRound(hueRect_.x - 4, hy - 4, hueRect_.w + 8, 8, 4, Color(1, 1, 1, 1));
+    c.StrokeRound(hueRect_.x - 4, hy - 4, hueRect_.w + 8, 8, 4, p.border);
 
     // Alpha slider with checkerboard.
-    alphaRect_ = { 280, 272, 246, 14 };
-    for (int i = 0; i < 82; i++) {
-        Color q = (i & 1) ? Color(0.82f, 0.82f, 0.82f) : Color(0.95f, 0.95f, 0.95f);
-        c.FillRect(alphaRect_.x + i * 3, alphaRect_.y, 3, alphaRect_.h, q);
+    int alphaPct = (int)std::lround(a_ * 100.0f / 255.0f);
+    c.DrawText(L"不透明度 " + std::to_wstring(alphaPct) + L"%", kRightX, 336, 180, 16, 10.5f,
+               p.muted, false, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    alphaRect_ = { kRightX, kAlphaY, kRightW, 14 };
+    for (int yy = 0; yy < 14; yy += 7) {
+        for (int xx = 0; xx < (int)alphaRect_.w; xx += 6) {
+            Color q = (((xx / 6) + yy / 7) & 1) ? Color(0.82f, 0.82f, 0.82f)
+                                                 : Color(0.95f, 0.95f, 0.95f);
+            c.FillRect(alphaRect_.x + xx, alphaRect_.y + yy, std::min(6, (int)alphaRect_.w - xx),
+                       (float)std::min(7, 14 - yy), q);
+        }
     }
-    for (int i = 0; i < 82; i++) {
-        float t = i / 81.0f;
-        Color color = Color(r_ / 255.0f, g_ / 255.0f, b_ / 255.0f, t);
-        c.FillRect(alphaRect_.x + i * 3, alphaRect_.y, 3, alphaRect_.h, color);
+    for (int i = 0; i < 64; i++) {
+        float t = i / 63.0f;
+        c.FillRect(alphaRect_.x + alphaRect_.w * i / 64.0f, alphaRect_.y,
+                   alphaRect_.w / 64.0f + 0.5f, alphaRect_.h,
+                   Color(r_ / 255.0f, g_ / 255.0f, b_ / 255.0f, t));
     }
     c.StrokeRound(alphaRect_.x, alphaRect_.y, alphaRect_.w, alphaRect_.h, 4, p.border);
     float ax = alphaRect_.x + (a_ / 255.0f) * alphaRect_.w;
-    c.FillCircle(ax, alphaRect_.y + 7, 6, p.fg);
-
-    // Preview with checkerboard.
-    previewRect_ = { 280, 300, 110, 66 };
-    for (int yy = 0; yy < 66; yy += 8)
-        for (int xx = 0; xx < 110; xx += 8) {
-            Color q = ((xx / 8 + yy / 8) & 1) ? Color(0.82f, 0.82f, 0.82f) : Color(0.95f, 0.95f, 0.95f);
-            c.FillRect(previewRect_.x + xx, previewRect_.y + yy, 8, 8, q);
-        }
-    c.FillRect(previewRect_.x, previewRect_.y, previewRect_.w, previewRect_.h, Current());
-    c.StrokeRound(previewRect_.x, previewRect_.y, previewRect_.w, previewRect_.h, 6, p.border);
+    c.FillCircle(ax, alphaRect_.y + 7, 7, Color(1, 1, 1, 1));
+    c.DrawEllipse(ax, alphaRect_.y + 7, 7, 7, p.border, 1.0f);
+    c.FillCircle(ax, alphaRect_.y + 7, 4.0f, Current());
 
     const wchar_t* labels[4] = { L"R", L"G", L"B", L"A" };
     for (int i = 0; i < 4; i++)
-        c.DrawText(labels[i], 410 + i * 54, 306, 44, 18, 11, p.fg, true, false,
-                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
-    c.DrawText(L"透明度", 280, 250, 100, 18, 10.5f, p.muted, false, false,
-               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
-    c.DrawText(L"十六进制", 410, 362, 100, 18, 11, p.fg, false, false,
-               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+        c.DrawText(labels[i], kRightX + i * 60.0f, kFieldLabelY, 52, 14, 10.5f, p.muted, true, false,
+                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    c.DrawText(L"十六进制", kRightX + 244.0f, kFieldLabelY, 140, 14, 10.5f, p.muted, true, false,
+               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    c.DrawText(L"右键预设色块：用当前颜色替换", kRightX, 436, kRightW, 16, 10.5f, p.muted,
+               false, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
-    applyRect_ = { w - 286, h - 54, 130, 36 };
-    cancelRect_ = { w - 144, h - 54, 126, 36 };
-    c.FillRound(applyRect_.x, applyRect_.y, applyRect_.w, applyRect_.h, 7, p.accent);
+    // ---- bottom actions ----
+    applyRect_ = { w - 24 - 118, h - 54, 118, 36 };
+    cancelRect_ = { applyRect_.x - 8 - 92, h - 54, 92, 36 };
+    auto hoverOverlay = [&](const DRect& r, const Color& base, int button) {
+        c.FillRound(r.x, r.y, r.w, r.h, lithemd::ui::tokens::RadiusButton, base);
+        float hv = HoverLevel(ButtonKey(button));
+        if (hv > 0.01f)
+            c.FillRound(r.x, r.y, r.w, r.h, lithemd::ui::tokens::RadiusButton,
+                        Color(1.0f, 1.0f, 1.0f, 0.14f * hv));
+    };
+    hoverOverlay(applyRect_, p.accent, HoverApply);
     c.DrawText(L"确定", applyRect_.x, applyRect_.y, applyRect_.w, applyRect_.h, 12.5f,
                Color(1, 1, 1, 1), true, false, DWRITE_TEXT_ALIGNMENT_CENTER,
                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    c.FillRound(cancelRect_.x, cancelRect_.y, cancelRect_.w, cancelRect_.h, 7, p.surface);
-    c.StrokeRound(cancelRect_.x, cancelRect_.y, cancelRect_.w, cancelRect_.h, 7, p.border);
-    c.DrawText(L"取消", cancelRect_.x, cancelRect_.y, cancelRect_.w, cancelRect_.h, 12,
-               p.fg, false, false, DWRITE_TEXT_ALIGNMENT_CENTER,
-               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    drawSecondary(cancelRect_, L"取消", HoverCancel, true, false);
+
     c.End();
     LayoutEdits();
 }
 
 LRESULT ColorPickerWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
     case WM_CREATE: {
         for (int i = 0; i < 5; i++) {
             DWORD style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL;
@@ -549,6 +728,12 @@ LRESULT ColorPickerWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd_, &ps);
         return 0;
     }
+    case WM_TIMER:
+        if (wp == 1) {
+            AdvanceHoverAnim();
+            return 0;
+        }
+        break;
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (HIWORD(wp) == EN_CHANGE && !updating_) {
@@ -566,18 +751,20 @@ LRESULT ColorPickerWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONDOWN: {
+        SetFocus(hwnd_);
         float sc = GetDpiForWindow(hwnd_) / 96.0f;
         float x = GET_X_LPARAM(lp) / sc, y = GET_Y_LPARAM(lp) / sc;
         int count = settings_ ? (int)settings_->inkPresets.size() : 0;
-        for (int i = 0; i < std::min(12, count); i++) {
-            if (!presetRects_[i].Contains(x, y)) continue;
-            if (pinRects_[i].Contains(x, y)) ToggleToolbarPreset(i);
-            else SelectPreset(i);
-            return 0;
+        for (int i = 0; i < std::min(Settings::MaxInkPresets, count); i++) {
+            if (presetRects_[i].Contains(x, y)) {
+                SelectPreset(i);
+                return 0;
+            }
         }
-        if (newRect_.Contains(x, y)) { NewPreset(); return 0; }
+        if (newRect_.Contains(x, y)) { if (CanAddPreset()) NewPreset(); return 0; }
         if (deleteRect_.Contains(x, y)) { DeletePreset(); return 0; }
         if (resetRect_.Contains(x, y)) { ResetPresets(); return 0; }
+        if (pinToggleRect_.Contains(x, y)) { ToggleToolbarPreset(presetIndex_); return 0; }
         if (svRect_.Contains(x, y)) {
             drag_ = 0;
             sat_ = std::clamp((x - svRect_.x) / svRect_.w, 0.0f, 1.0f);
@@ -588,7 +775,7 @@ LRESULT ColorPickerWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (hueRect_.Contains(x, y)) {
             drag_ = 1;
-            hue_ = (int)std::clamp((y - hueRect_.y) / hueRect_.h, 0.0f, 0.999f) * 360;
+            hue_ = (int)(std::clamp((y - hueRect_.y) / hueRect_.h, 0.0f, 0.999f) * 360.0f);
             SetCapture(hwnd_);
             SetFromHsv();
             return 0;
@@ -608,27 +795,62 @@ LRESULT ColorPickerWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         float sc = GetDpiForWindow(hwnd_) / 96.0f;
         float x = GET_X_LPARAM(lp) / sc, y = GET_Y_LPARAM(lp) / sc;
         int count = settings_ ? (int)settings_->inkPresets.size() : 0;
-        for (int i = 0; i < std::min(12, count); i++)
+        for (int i = 0; i < std::min(Settings::MaxInkPresets, count); i++) {
             if (presetRects_[i].Contains(x, y)) { ReplacePreset(i); return 0; }
+        }
         break;
     }
-    case WM_MOUSEMOVE:
+    case WM_MOUSEMOVE: {
+        float sc = GetDpiForWindow(hwnd_) / 96.0f;
+        float x = GET_X_LPARAM(lp) / sc, y = GET_Y_LPARAM(lp) / sc;
         if (drag_ >= 0) {
-            float sc = GetDpiForWindow(hwnd_) / 96.0f;
-            float x = GET_X_LPARAM(lp) / sc, y = GET_Y_LPARAM(lp) / sc;
             if (drag_ == 0) {
                 sat_ = std::clamp((x - svRect_.x) / svRect_.w, 0.0f, 1.0f);
                 val_ = std::clamp(1.0f - (y - svRect_.y) / svRect_.h, 0.0f, 1.0f);
                 SetFromHsv();
             } else if (drag_ == 1) {
-                hue_ = (int)(std::clamp((y - hueRect_.y) / hueRect_.h, 0.0f, 0.999f) * 360);
+                hue_ = (int)(std::clamp((y - hueRect_.y) / hueRect_.h, 0.0f, 0.999f) * 360.0f);
                 SetFromHsv();
             } else {
                 SetChannel(3, (int)std::lround(std::clamp((x - alphaRect_.x) / alphaRect_.w, 0.0f, 1.0f) * 255.0f));
             }
             return 0;
         }
-        break;
+        int count = settings_ ? (int)settings_->inkPresets.size() : 0;
+        int hoverPreset = -1;
+        for (int i = 0; i < std::min(Settings::MaxInkPresets, count); i++) {
+            if (presetRects_[i].Contains(x, y)) { hoverPreset = i; break; }
+        }
+        int hoverButton = HoverNone;
+        if (hoverPreset < 0) {
+            if (newRect_.Contains(x, y) && CanAddPreset()) hoverButton = HoverAdd;
+            else if (resetRect_.Contains(x, y)) hoverButton = HoverReset;
+            else if (deleteRect_.Contains(x, y) && settings_ && settings_->inkPresets.size() > 1)
+                hoverButton = HoverDelete;
+            else if (pinToggleRect_.Contains(x, y)) hoverButton = HoverPin;
+            else if (applyRect_.Contains(x, y)) hoverButton = HoverApply;
+            else if (cancelRect_.Contains(x, y)) hoverButton = HoverCancel;
+        }
+        if (hoverPreset != hoverPreset_ || hoverButton != hoverButton_) {
+            hoverPreset_ = hoverPreset;
+            hoverButton_ = hoverButton;
+            SyncHoverAnim();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        bool hand = hoverPreset >= 0 || hoverButton != HoverNone;
+        SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (hoverPreset_ >= 0 || hoverButton_ != HoverNone) {
+            hoverPreset_ = -1;
+            hoverButton_ = HoverNone;
+            SyncHoverAnim();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
     case WM_LBUTTONUP:
         if (drag_ >= 0) {
             drag_ = -1;
@@ -644,10 +866,15 @@ LRESULT ColorPickerWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         Close();
         return 0;
     case WM_NCDESTROY:
+        if (hoverTimer_) {
+            KillTimer(hwnd_, 1);
+            hoverTimer_ = 0;
+        }
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
         if (owner_) {
             EnableWindow(owner_, TRUE);
             SetForegroundWindow(owner_);
+            RedrawWindow(owner_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
         delete this;
         return 0;

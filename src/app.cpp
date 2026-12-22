@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -1020,6 +1021,50 @@ private:
         rects_.push_back(std::move(r));
     }
 
+    bool HoverIsOn(int key) const {
+        if (key >= 200000) return navHover_ == key - 200000;
+        return hover_ == key - 100000;
+    }
+    float HoverLevel(int key) const {
+        if (lithemd::ui::anim::ReducedMotion()) return HoverIsOn(key) ? 1.0f : 0.0f;
+        auto it = hoverFades_.find(key);
+        return it == hoverFades_.end() ? 0.0f : it->second;
+    }
+    void SyncHoverAnim() {
+        if (!hwnd_) return;
+        if (lithemd::ui::anim::ReducedMotion()) {
+            hoverFades_.clear();
+            if (hoverTimer_) { KillTimer(hwnd_, 1); hoverTimer_ = 0; }
+            return;
+        }
+        if (hover_) hoverFades_.try_emplace(100000 + hover_, 0.0f);
+        if (navHover_) hoverFades_.try_emplace(200000 + navHover_, 0.0f);
+        if (!hoverFades_.empty() && !hoverTimer_) {
+            hoverLast_ = GetTickCount64();
+            hoverTimer_ = SetTimer(hwnd_, 1, 15, nullptr);
+        }
+    }
+    void AdvanceHoverAnim() {
+        if (!hoverTimer_ || !hwnd_) return;
+        ULONGLONG now = GetTickCount64();
+        float dt = std::min(0.05f, (now - hoverLast_) / 1000.0f);
+        hoverLast_ = now;
+        bool busy = false;
+        for (auto it = hoverFades_.begin(); it != hoverFades_.end();) {
+            float target = HoverIsOn(it->first) ? 1.0f : 0.0f;
+            it->second = lithemd::ui::anim::Approach(
+                it->second, target, dt, lithemd::ui::tokens::MotionHoverMs);
+            if (std::abs(it->second - target) < 0.01f) {
+                it->second = target;
+                if (target <= 0.0f) { it = hoverFades_.erase(it); continue; }
+            } else {
+                busy = true;
+            }
+            ++it;
+        }
+        if (!busy) { KillTimer(hwnd_, 1); hoverTimer_ = 0; }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
     void Paint();
     LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
     void Click(int id);
@@ -1062,6 +1107,9 @@ private:
     std::vector<Check> toolChecks_;
     std::set<std::wstring> selectedExts_;
     int hover_ = 0;
+    std::map<int, float> hoverFades_;
+    UINT_PTR hoverTimer_ = 0;
+    ULONGLONG hoverLast_ = 0;
     float scrollY_ = 0.0f;
     bool navCollapsed_ = false;
     bool navHoverOpen_ = false;
@@ -1268,12 +1316,16 @@ void SettingsWindow::PaintNav(Canvas& c, float width, float height) {
     if (activeAnchor == 0) activeAnchor = firstItem;
 
     for (auto& row : navRows_) {
-        bool hover = navHover_ == row.id;
+        float hv = HoverLevel(200000 + row.id);
         bool active = !row.header && row.id == activeAnchor;
         float rx = 8.0f;
         float rw = width - 16.0f;
         if (active) c.FillRound(rx, row.y + 2, rw, row.h - 4, 6, p.accentSoft);
-        else if (hover) c.FillRound(rx, row.y + 2, rw, row.h - 4, 6, p.hover);
+        else if (hv > 0.01f) {
+            Color bg = p.hover;
+            bg.a *= hv;
+            c.FillRound(rx, row.y + 2, rw, row.h - 4, 6, bg);
+        }
         if (active) c.FillRound(4, row.y + 7, 3, row.h - 14, 1.5f, p.accent);
 
         float iconX = rail ? (width - 18.0f) * 0.5f : 18.0f;
@@ -1676,7 +1728,14 @@ SOFTWARE.)LIC";
                DWRITE_TEXT_ALIGNMENT_CENTER);
 
     for (auto& r : rects_) {
-        if (r.enabled && r.id == hover_) c.FillRound(r.x, r.y, r.w, r.h, 7, p.hover);
+        if (r.enabled) {
+            float hv = HoverLevel(100000 + r.id);
+            if (hv > 0.01f) {
+                Color bg = p.hover;
+                bg.a *= hv;
+                c.FillRound(r.x, r.y, r.w, r.h, 7, bg);
+            }
+        }
         if (r.id == 68) {
             c.StrokeRound(r.x, r.y, r.w, r.h, 7, p.border);
             std::wstring shown = opacityEditing_
@@ -2018,8 +2077,8 @@ void SettingsWindow::Click(int id) {
         settings_->contentWidth = 1040;
         settings_->inkToolsVisible = Settings::DefaultInkTools;
         settings_->inkPresets = DefaultInkPresets();
-        settings_->inkToolbarPresets = { 0, 1, 2, 3, 4 };
-        settings_->fullscreenInkPresets = { 0, 1, 2 };
+        settings_->inkToolbarPresets = DefaultInkToolbarSlots();
+        settings_->fullscreenInkPresets = DefaultFullscreenInkSlots();
         settings_->fullscreenToolbarTop = false;
         settings_->fullscreenPenWidth = 3;
         settings_->fullscreenEraserSize = 18;
@@ -2123,8 +2182,8 @@ void SettingsWindow::Click(int id) {
         settings_->wheelStep = 3;
         settings_->inkToolsVisible = Settings::DefaultInkTools;
         settings_->inkPresets = DefaultInkPresets();
-        settings_->inkToolbarPresets = { 0, 1, 2, 3, 4 };
-        settings_->fullscreenInkPresets = { 0, 1, 2 };
+        settings_->inkToolbarPresets = DefaultInkToolbarSlots();
+        settings_->fullscreenInkPresets = DefaultFullscreenInkSlots();
         settings_->fullscreenToolbarTop = false;
         settings_->fullscreenPenWidth = 3;
         settings_->fullscreenEraserSize = 18;
@@ -2216,6 +2275,12 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd_, &ps);
         return 0;
     }
+    case WM_TIMER:
+        if (wp == 1) {
+            AdvanceHoverAnim();
+            return 0;
+        }
+        break;
     case WM_MOUSEMOVE: {
         float scale = GetDpiForWindow(hwnd_) / 96.0f;
         float rawX = GET_X_LPARAM(lp) / scale, rawY = GET_Y_LPARAM(lp) / scale;
@@ -2235,7 +2300,13 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& row : navRows_) {
                 if (rawY >= row.y && rawY < row.y + row.h) { navHover = row.id; break; }
             }
-            if (navHover != navHover_) { navHover_ = navHover; InvalidateRect(hwnd_, nullptr, FALSE); }
+            bool hoverChanged = false;
+            if (navHover != navHover_) { navHover_ = navHover; hoverChanged = true; }
+            if (hover_ != 0) { hover_ = 0; hoverChanged = true; }
+            if (hoverChanged) {
+                SyncHoverAnim();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             SetCursor(LoadCursorW(nullptr, navHover ? IDC_HAND : IDC_ARROW));
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
             TrackMouseEvent(&tme);
@@ -2249,7 +2320,13 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         for (auto& ch : toolChecks_) if (ch.rect.Contains(x, y)) { overCheck = true; break; }
         bool overLink = aboutExpanded_ &&
                         (contributorLinkRect_.Contains(x, y) || contributorLinkRect2_.Contains(x, y));
-        if (hover != hover_) { hover_ = hover; InvalidateRect(hwnd_, nullptr, FALSE); }
+        bool hoverChanged = false;
+        if (navHover_ != 0) { navHover_ = 0; hoverChanged = true; }
+        if (hover != hover_) { hover_ = hover; hoverChanged = true; }
+        if (hoverChanged) {
+            SyncHoverAnim();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
         SetCursor(LoadCursorW(nullptr, (hover || overCheck || overLink) ? IDC_HAND : IDC_ARROW));
         TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
         TrackMouseEvent(&tme);
@@ -2259,6 +2336,7 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         hover_ = 0;
         navHover_ = 0;
         navHoverOpen_ = false;
+        SyncHoverAnim();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
@@ -2449,6 +2527,7 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (closed_) closed_();
         return 0;
     case WM_NCDESTROY:
+        if (hoverTimer_) { KillTimer(hwnd_, 1); hoverTimer_ = 0; }
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
         delete this;
         return 0;
@@ -2691,12 +2770,35 @@ private:
                 return 0;
             }
             if (wp == 3) {
-                if (GetTickCount64() >= toastUntil_) {
+                ULONGLONG now = GetTickCount64();
+                if (now >= toastUntil_) {
                     toastText_.clear();
                     KillTimer(hwnd_, 3);
                     toastTimer_ = 0;
                     InvalidateChrome();
+                    return 0;
                 }
+                if (!lithemd::ui::anim::ReducedMotion()) {
+                    constexpr ULONGLONG kFade = 120;
+                    bool entering = now < toastStart_ + kFade;
+                    bool exiting = now + kFade > toastUntil_;
+                    if (entering || exiting) {
+                        toastTimer_ = SetTimer(hwnd_, 3, 15, nullptr);
+                        InvalidateChrome();
+                    } else {
+                        ULONGLONG wait = toastUntil_ - kFade - now;
+                        UINT interval = (UINT)std::clamp<ULONGLONG>(wait, 15, 500);
+                        toastTimer_ = SetTimer(hwnd_, 3, interval, nullptr);
+                        InvalidateChrome();
+                    }
+                } else {
+                    UINT interval = (UINT)std::clamp<ULONGLONG>(toastUntil_ - now, 15, 500);
+                    toastTimer_ = SetTimer(hwnd_, 3, interval, nullptr);
+                }
+                return 0;
+            }
+            if (wp == 4) {
+                AdvanceHoverAnim();
                 return 0;
             }
             break;
@@ -2723,25 +2825,41 @@ private:
                     if (h.closeRect.Contains(x, y)) { hover = h.index; close = true; break; }
                     if (h.rect.Contains(x, y)) { hover = h.index; break; }
                 }
+                bool changed = false;
                 if (hover != hoverTab_ || close != hoverTabClose_) {
                     hoverTab_ = hover;
                     hoverTabClose_ = close;
                     UpdateTabTooltip(hover);
+                    changed = true;
+                }
+                if (hoverCmd_ != 0) {
+                    hoverCmd_ = 0;
+                    changed = true;
+                }
+                if (changed) {
+                    SyncHoverAnim();
                     InvalidateChrome();
                 }
-                hoverCmd_ = 0;
                 SetCursor(LoadCursorW(nullptr, (hover >= -1) ? IDC_HAND : IDC_ARROW));
             } else {
+                bool changed = false;
                 if (hoverTab_ != -2) {
                     hoverTab_ = -2;
                     hoverTabClose_ = false;
                     if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
-                    InvalidateChrome();
+                    changed = true;
                 }
                 int hover = 0;
                 for (auto& b : buttons_)
                     if (b.enabled && b.rect.Contains(x, y)) { hover = b.cmd; break; }
-                if (hover != hoverCmd_) { hoverCmd_ = hover; InvalidateChrome(); }
+                if (hover != hoverCmd_) {
+                    hoverCmd_ = hover;
+                    changed = true;
+                }
+                if (changed) {
+                    SyncHoverAnim();
+                    InvalidateChrome();
+                }
                 SetCursor(LoadCursorW(nullptr, hover ? IDC_HAND : IDC_ARROW));
             }
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
@@ -2753,6 +2871,7 @@ private:
             hoverTab_ = -2;
             hoverTabClose_ = false;
             if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
+            SyncHoverAnim();
             InvalidateChrome();
             return 0;
         case WM_LBUTTONDOWN: {
@@ -4508,12 +4627,14 @@ private:
 
     void DrawButton(Canvas& c, const HeaderBtn& b) {
         auto& p = c.palette();
-        bool hover = hoverCmd_ == b.cmd && b.enabled;
+        float hover = b.enabled ? HoverLevel(b.cmd) : 0.0f;
         bool zoomBtn = b.cmd == CMD_ZOOM_OUT || b.cmd == CMD_ZOOM_RESET || b.cmd == CMD_ZOOM_IN;
         if (b.active) {
             c.FillRound(b.rect.x, b.rect.y, b.rect.w, b.rect.h, 7, p.accentSoft);
-        } else if (hover) {
-            c.FillRound(b.rect.x, b.rect.y, b.rect.w, b.rect.h, 7, p.chromeHover);
+        } else if (hover > 0.01f) {
+            Color bg = p.chromeHover;
+            bg.a *= hover;
+            c.FillRound(b.rect.x, b.rect.y, b.rect.w, b.rect.h, 7, bg);
         }
         Color fg = !b.enabled ? p.muted : (b.active ? p.accent : p.fg);
         if (!b.enabled) fg.a = 0.42f;
@@ -4613,12 +4734,14 @@ private:
         for (auto& d : desc) {
             DRect r{ x, 4, d.width, kTabStripH - 5.0f };
             if (r.x + r.w > 40 && r.x < viewW) {
-                bool hover = hoverTab_ == d.index;
+                float hover = HoverLevel(TabHoverKey(d.index));
                 if (d.active) {
                     c.FillRound(r.x, r.y, r.w, r.h, 8, p.paperBg);
                     c.StrokeRound(r.x, r.y, r.w, r.h, 8, p.chromeBorder);
-                } else if (hover) {
-                    c.FillRound(r.x, r.y, r.w, r.h, 8, p.chromeHover);
+                } else if (hover > 0.01f) {
+                    Color bg = p.chromeHover;
+                    bg.a *= hover;
+                    c.FillRound(r.x, r.y, r.w, r.h, 8, bg);
                 }
                 float leftPad = d.home ? 34.0f : 14.0f;
                 float rightReserve = d.home ? 12.0f : 36.0f;
@@ -4634,10 +4757,15 @@ private:
                 DRect closeR{};
                 if (!d.home) {
                     closeR = { r.x + r.w - 31, r.y + (r.h - 26) / 2, 26, 26 };
-                    bool ch = hoverTab_ == d.index && hoverTabClose_;
-                    if (ch) c.FillRound(closeR.x, closeR.y, closeR.w, closeR.h, 6, p.chromeHover);
+                    float ch = HoverLevel(TabCloseKey(d.index));
+                    if (ch > 0.01f) {
+                        Color cb = p.chromeHover;
+                        cb.a *= ch;
+                        c.FillRound(closeR.x, closeR.y, closeR.w, closeR.h, 6, cb);
+                    }
+                    Color closeFg = MixColor(p.muted, p.fg, ch);
                     c.DrawText(L"×", closeR.x, closeR.y - 1, closeR.w, closeR.h, 15.0f,
-                               ch ? p.fg : p.muted, false, false,
+                               closeFg, false, false,
                                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                                false);
                 }
@@ -4651,6 +4779,69 @@ private:
             x += d.width + 2.0f;
         }
         // No underline indicator: the elevated active tab card is the Edge-style cue.
+    }
+
+    static int TabHoverKey(int index) { return 100000 + index + 1; }
+    static int TabCloseKey(int index) { return 200000 + index + 1; }
+
+    bool HoverIsOn(int key) const {
+        if (key >= 200000) return hoverTabClose_ && hoverTab_ == key - 200001;
+        if (key >= 100000) return hoverTab_ == key - 100001;
+        return hoverCmd_ == key;
+    }
+
+    float HoverLevel(int key) const {
+        if (lithemd::ui::anim::ReducedMotion()) return HoverIsOn(key) ? 1.0f : 0.0f;
+        auto it = hoverFades_.find(key);
+        return it == hoverFades_.end() ? 0.0f : it->second;
+    }
+
+    void SyncHoverAnim() {
+        if (!hwnd_) return;
+        if (lithemd::ui::anim::ReducedMotion()) {
+            hoverFades_.clear();
+            if (hoverTimer_) {
+                KillTimer(hwnd_, 4);
+                hoverTimer_ = 0;
+            }
+            return;
+        }
+        if (hoverCmd_ > 0) hoverFades_.try_emplace(hoverCmd_, 0.0f);
+        if (hoverTab_ > -2) hoverFades_.try_emplace(TabHoverKey(hoverTab_), 0.0f);
+        if (hoverTab_ > -2 && hoverTabClose_)
+            hoverFades_.try_emplace(TabCloseKey(hoverTab_), 0.0f);
+        if (!hoverFades_.empty() && !hoverTimer_) {
+            hoverLast_ = GetTickCount64();
+            hoverTimer_ = SetTimer(hwnd_, 4, 15, nullptr);
+        }
+    }
+
+    void AdvanceHoverAnim() {
+        if (!hoverTimer_ || !hwnd_) return;
+        ULONGLONG now = GetTickCount64();
+        float dt = std::min(0.05f, (now - hoverLast_) / 1000.0f);
+        hoverLast_ = now;
+        bool busy = false;
+        for (auto it = hoverFades_.begin(); it != hoverFades_.end();) {
+            float target = HoverIsOn(it->first) ? 1.0f : 0.0f;
+            it->second = lithemd::ui::anim::Approach(
+                it->second, target, dt, lithemd::ui::tokens::MotionHoverMs);
+            if (std::abs(it->second - target) < 0.01f) {
+                it->second = target;
+                if (target <= 0.0f) {
+                    it = hoverFades_.erase(it);
+                    continue;
+                }
+            } else {
+                busy = true;
+            }
+            ++it;
+        }
+        if (!busy) {
+            KillTimer(hwnd_, 4);
+            hoverTimer_ = 0;
+        }
+        InvalidateChrome();
     }
 
     void SetTabIndicatorTarget(float x, float width) {
@@ -4702,8 +4893,12 @@ private:
 
     void ShowToast(std::wstring text, UINT durationMs = 2600) {
         toastText_ = std::move(text);
-        toastUntil_ = GetTickCount64() + durationMs;
-        if (!toastTimer_ && hwnd_) toastTimer_ = SetTimer(hwnd_, 3, 150, nullptr);
+        toastStart_ = GetTickCount64();
+        toastUntil_ = toastStart_ + durationMs;
+        if (hwnd_) {
+            if (toastTimer_) KillTimer(hwnd_, 3);
+            toastTimer_ = SetTimer(hwnd_, 3, 15, nullptr);
+        }
         InvalidateChrome();
     }
 
@@ -4811,11 +5006,26 @@ private:
                                     40.0f);
             tw = std::max(tw, 120.0f);
             float tx = (w - tw) * 0.5f;
-            float ty = statusY - 44.0f;
-            c.FillRound(tx, ty, tw, 34.0f, lithemd::ui::tokens::RadiusCard, p.paperBg);
-            c.StrokeRound(tx, ty, tw, 34.0f, lithemd::ui::tokens::RadiusCard, p.chromeBorder);
+            float alpha = 1.0f, slide = 0.0f;
+            if (!lithemd::ui::anim::ReducedMotion() && toastStart_ > 0) {
+                ULONGLONG now = GetTickCount64();
+                float inT = std::clamp((now - toastStart_) / 120.0f, 0.0f, 1.0f);
+                float outT = std::clamp((toastUntil_ - now) / 120.0f, 0.0f, 1.0f);
+                float easeIn = lithemd::ui::anim::EaseStandard(inT);
+                alpha = std::min(easeIn, outT);
+                slide = (1.0f - easeIn) * 6.0f;
+            }
+            Color bg = p.paperBg;
+            bg.a *= alpha;
+            Color border = p.chromeBorder;
+            border.a *= alpha;
+            Color fg = p.fg;
+            fg.a *= alpha;
+            float ty = statusY - 44.0f + slide;
+            c.FillRound(tx, ty, tw, 34.0f, lithemd::ui::tokens::RadiusCard, bg);
+            c.StrokeRound(tx, ty, tw, 34.0f, lithemd::ui::tokens::RadiusCard, border);
             c.DrawText(toastText_, tx + 16, ty, tw - 32, 34, lithemd::ui::tokens::FontBodySm,
-                       p.fg, false, false, DWRITE_TEXT_ALIGNMENT_CENTER,
+                       fg, false, false, DWRITE_TEXT_ALIGNMENT_CENTER,
                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         }
         UpdateUiTargets();
@@ -4888,7 +5098,11 @@ private:
     bool tabIndicatorReady_ = false;
     UINT_PTR tabAnimTimer_ = 0;
     ULONGLONG tabAnimLast_ = 0;
+    std::map<int, float> hoverFades_;
+    UINT_PTR hoverTimer_ = 0;
+    ULONGLONG hoverLast_ = 0;
     std::wstring toastText_;
+    ULONGLONG toastStart_ = 0;
     ULONGLONG toastUntil_ = 0;
     UINT_PTR toastTimer_ = 0;
 };

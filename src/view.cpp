@@ -4,6 +4,8 @@
 #include "latex.h"
 #include "pdf.h"
 #include "ui/editor_pane.h"
+#include "ui/ui_anim.h"
+#include "ui/ui_tokens.h"
 #include "platform/win32/file_atomic.h"
 #include "platform/win32/legacy_codec.h"
 #include <algorithm>
@@ -150,9 +152,71 @@ DocView::~DocView() {
     editor_.reset();
     if (panTimerResolution_) { timeEndPeriod(1); panTimerResolution_ = false; }
     if (hwnd_) KillTimer(hwnd_, 3);
+    if (hwnd_ && hoverTimer_) KillTimer(hwnd_, 4);
     if (inkEdit_) DestroyWindow(inkEdit_);
     if (inkEditFont_) DeleteObject(inkEditFont_);
     if (inkEditBrush_) DeleteObject(inkEditBrush_);
+}
+
+bool DocView::HoverIsOn(int key) const {
+    if (key >= 20000) return hoverWorkspace_ == key - 20000;
+    if (key >= 10000) return hoverWelcome_ == key - 10000;
+    return inkHover_ == key;
+}
+
+float DocView::HoverLevel(int key) const {
+    if (lithemd::ui::anim::ReducedMotion()) return HoverIsOn(key) ? 1.0f : 0.0f;
+    auto it = hoverFades_.find(key);
+    return it == hoverFades_.end() ? 0.0f : it->second;
+}
+
+void DocView::SyncHoverAnim() {
+    if (!hwnd_) return;
+    if (lithemd::ui::anim::ReducedMotion()) {
+        ClearHoverAnim();
+        return;
+    }
+    if (inkHover_ > 0) hoverFades_.try_emplace(inkHover_, 0.0f);
+    if (hoverWelcome_ >= 0) hoverFades_.try_emplace(10000 + hoverWelcome_, 0.0f);
+    if (hoverWorkspace_ >= 0) hoverFades_.try_emplace(20000 + hoverWorkspace_, 0.0f);
+    if (!hoverFades_.empty() && !hoverTimer_) {
+        hoverLast_ = GetTickCount64();
+        hoverTimer_ = SetTimer(hwnd_, 4, 15, nullptr);
+    }
+}
+
+void DocView::AdvanceHoverAnim() {
+    if (!hoverTimer_ || !hwnd_) return;
+    ULONGLONG now = GetTickCount64();
+    float dt = std::min(0.05f, (now - hoverLast_) / 1000.0f);
+    hoverLast_ = now;
+    bool busy = false;
+    for (auto it = hoverFades_.begin(); it != hoverFades_.end();) {
+        float target = HoverIsOn(it->first) ? 1.0f : 0.0f;
+        it->second = lithemd::ui::anim::Approach(
+            it->second, target, dt, lithemd::ui::tokens::MotionHoverMs);
+        if (std::abs(it->second - target) < 0.01f) {
+            it->second = target;
+            if (target <= 0.0f) {
+                it = hoverFades_.erase(it);
+                continue;
+            }
+        } else {
+            busy = true;
+        }
+        ++it;
+    }
+    if (!busy) {
+        KillTimer(hwnd_, 4);
+        hoverTimer_ = 0;
+    }
+    InvalidateAll();
+}
+
+void DocView::ClearHoverAnim() {
+    if (hoverTimer_ && hwnd_) KillTimer(hwnd_, 4);
+    hoverTimer_ = 0;
+    hoverFades_.clear();
 }
 
 void DocView::Register(HINSTANCE inst) {
@@ -339,6 +403,7 @@ void DocView::ClearDocument() {
     inkButtons_.clear();
     inkBarRect_ = DRect{};
     inkHover_ = 0;
+    ClearHoverAnim();
     inkSelection_.clear();
     inkDragMode_ = 0;
     inkSelectionBarRect_ = DRect{};
@@ -420,6 +485,7 @@ void DocView::SetDocument(std::unique_ptr<Document> doc, bool preserveScroll, bo
     inkButtons_.clear();
     inkBarRect_ = DRect{};
     inkHover_ = 0;
+    ClearHoverAnim();
     inkSelection_.clear();
     inkDragMode_ = 0;
     inkSelectionBarRect_ = DRect{};
@@ -504,6 +570,7 @@ void DocView::SetError(const std::wstring& message, const std::wstring& path, co
     inkButtons_.clear();
     inkBarRect_ = DRect{};
     inkHover_ = 0;
+    ClearHoverAnim();
     inkSelection_.clear();
     inkDragMode_ = 0;
     inkSelectionBarRect_ = DRect{};
@@ -708,6 +775,7 @@ void DocView::SetSource(bool source) {
     // this guard Ctrl+1 would switch to an empty rendered view.
     if (!source && doc_->kind == DocKind::Text) return;
     inkHover_ = 0;
+    ClearHoverAnim();
     inkButtons_.clear();
     inkSelection_.clear();
     inkDragMode_ = 0;
@@ -1800,6 +1868,7 @@ void DocView::WelcomeResetRecentPaging() {
     welcomeRecentScroll_ = 0;
     scrollY_ = 0;
     hoverWelcome_ = -1;
+    SyncHoverAnim();
 }
 
 void DocView::WelcomeScrollRecent(int delta) {
@@ -1822,6 +1891,7 @@ void DocView::WelcomeScrollRecent(int delta) {
     }
     hoverWelcome_ = -1;
     hoverWorkspace_ = -1;
+    SyncHoverAnim();
     InvalidateAll();
 }
 
@@ -1832,6 +1902,7 @@ void DocView::WelcomeScrollWorkspace(int delta) {
     float step = delta / 120.0f * 60.0f;
     welcomeWorkspaceScroll_ = Clampf(welcomeWorkspaceScroll_ - step, 0, maxScroll);
     hoverWorkspace_ = -1;
+    SyncHoverAnim();
     InvalidateAll();
 }
 
@@ -1949,7 +2020,12 @@ void DocView::PaintWelcome(Canvas& c) {
                 y += rowH;
                 continue;
             }
-            if (hoverWelcome_ == i) c.FillRound(r.x, r.y, r.w, r.h, 6, p.hover);
+            float hv = HoverLevel(10000 + i);
+            if (hv > 0.01f) {
+                Color bg = p.hover;
+                bg.a *= hv;
+                c.FillRound(r.x, r.y, r.w, r.h, 6, bg);
+            }
             const std::wstring& path = recent_[(size_t)i];
             bool exists = FileExists(path);
             float nameW = std::max(20.0f, r.w - 50.0f);
@@ -1960,9 +2036,13 @@ void DocView::PaintWelcome(Canvas& c) {
                        10.5f, p.muted, false, false, DWRITE_TEXT_ALIGNMENT_LEADING,
                        DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
             DRect del{ r.x + r.w - 28, r.y + (rowH - 22) * 0.5f, 22, 22 };
-            if (hoverWelcome_ == i) {
-                c.FillRound(del.x, del.y, del.w, del.h, 4, p.hover);
-                c.DrawText(L"×", del.x, del.y - 1, del.w, del.h, 14.0f, p.muted, false, false,
+            if (hv > 0.01f) {
+                Color delBg = p.hover;
+                delBg.a *= hv;
+                c.FillRound(del.x, del.y, del.w, del.h, 4, delBg);
+                Color delFg = p.muted;
+                delFg.a *= hv;
+                c.DrawText(L"×", del.x, del.y - 1, del.w, del.h, 14.0f, delFg, false, false,
                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
             }
             welcomeRecentRects_.push_back(r);
@@ -2013,7 +2093,12 @@ void DocView::PaintWelcome(Canvas& c) {
                 y += rowH;
                 continue;
             }
-            if (hoverWorkspace_ == i) c.FillRound(r.x, r.y, r.w, r.h, 6, p.hover);
+            float hv = HoverLevel(20000 + i);
+            if (hv > 0.01f) {
+                Color bg = p.hover;
+                bg.a *= hv;
+                c.FillRound(r.x, r.y, r.w, r.h, 6, bg);
+            }
             const std::wstring& path = workspaces_[(size_t)i];
             bool exists = DirExists(path);
             float textW2 = std::max(20.0f, r.w - 16.0f);
@@ -3399,6 +3484,7 @@ void DocView::OnMouseMove(int px, int py) {
         if (overBar) InkHitButton(x, y, action);
         if (action != inkHover_) {
             inkHover_ = action;
+            SyncHoverAnim();
             InvalidateAll();
         }
         if (action) {
@@ -3492,6 +3578,7 @@ void DocView::OnMouseMove(int px, int py) {
         if (hover != hoverWelcome_ || workspaceHover != hoverWorkspace_) {
             hoverWelcome_ = hover;
             hoverWorkspace_ = workspaceHover;
+            SyncHoverAnim();
             InvalidateAll();
         }
         bool action = welcomeOpenRect_.Contains(x, wy) ||
@@ -3882,6 +3969,8 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hwnd_, 3);
             inkAutoShapeTimer_ = 0;
             RecognizeInkShape();
+        } else if (wp == 4) {
+            AdvanceHoverAnim();
         }
         return 0;
     case WM_CAPTURECHANGED:
@@ -3985,6 +4074,8 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         hoverJsonRow_ = -1;
         hoverWelcome_ = -1;
         hoverWorkspace_ = -1;
+        inkHover_ = 0;
+        SyncHoverAnim();
         hoverGridColSep_ = hoverGridRowSep_ = -1;
         hoverLink_.clear();
         hoverLinkBlock_ = -1;

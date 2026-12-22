@@ -349,6 +349,9 @@ private:
     DRect inkMorePanel_;
     bool inkMoreOpen_ = false;
     int inkHover_ = 0;
+    std::map<int, float> hoverFades_;
+    UINT_PTR hoverTimer_ = 0;
+    ULONGLONG hoverLast_ = 0;
     HWND inkEdit_ = nullptr;
     HFONT inkEditFont_ = nullptr;
     HBRUSH inkEditBrush_ = nullptr;
@@ -532,6 +535,11 @@ private:
     void OnMouseDown(int x, int y, bool ctrl);
     void OnMouseUp(int x, int y);
     void OnMouseMove(int x, int y);
+    bool HoverIsOn(int key) const;
+    float HoverLevel(int key) const;
+    void SyncHoverAnim();
+    void AdvanceHoverAnim();
+    void ClearHoverAnim();
     void OnMouseWheel(int delta, bool ctrl, bool shift, float x, float y);
     void OnKeyDown(WPARAM key);
     void OnCopy();
