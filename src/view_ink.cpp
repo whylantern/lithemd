@@ -1744,238 +1744,581 @@ void DocView::PaintInk(Canvas& c, bool exportOnly) {
     c.PopClip();
 }
 
+namespace {
+
+enum InkGlyph {
+    IG_SELECT = 0,
+    IG_PEN,
+    IG_ERASER,
+    IG_HIGHLIGHT,
+    IG_LINE,
+    IG_ARROW,
+    IG_RECT,
+    IG_ELLIPSE,
+    IG_TEXT,
+    IG_MORE
+};
+
+float InkLuminance(const Color& c) {
+    return 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
+}
+
+int InkGlyphForTool(int tool) {
+    switch (tool) {
+    case 0: return IG_PEN;
+    case 1: return IG_ERASER;
+    case 2: return IG_LINE;
+    case 3: return IG_ARROW;
+    case 4: return IG_RECT;
+    case 5: return IG_ELLIPSE;
+    case 6: return IG_TEXT;
+    default: return IG_SELECT;
+    }
+}
+
+// Small 18x18 vector icons, drawn with primitives so they stay crisp and do
+// not depend on any icon font being installed on the machine.
+void DrawInkGlyph(Canvas& c, int glyph, float x, float y, const Color& fg,
+                  const Color& cardBg, const Color& swatch) {
+    auto X = [x](float v) { return x + v; };
+    auto Y = [y](float v) { return y + v; };
+    switch (glyph) {
+    case IG_SELECT: {
+        D2D1_POINT_2F pts[] = {
+            { X(3.5f), Y(2.2f) }, { X(3.5f), Y(15.2f) }, { X(7.3f), Y(11.7f) },
+            { X(10.4f), Y(16.8f) }, { X(12.4f), Y(15.6f) }, { X(9.3f), Y(10.4f) },
+            { X(14.3f), Y(10.4f) }
+        };
+        c.FillPolygon(pts, 7, fg);
+        break;
+    }
+    case IG_PEN: {
+        D2D1_POINT_2F body[] = {
+            { X(6.0f), Y(11.6f) }, { X(11.8f), Y(5.8f) },
+            { X(14.6f), Y(8.6f) }, { X(8.8f), Y(14.4f) }
+        };
+        c.FillPolygon(body, 4, fg);
+        D2D1_POINT_2F tip[] = {
+            { X(5.5f), Y(15.8f) }, { X(6.7f), Y(11.3f) }, { X(10.2f), Y(14.2f) }
+        };
+        c.FillPolygon(tip, 3, fg);
+        break;
+    }
+    case IG_ERASER: {
+        D2D1_POINT_2F body[] = {
+            { X(2.6f), Y(12.8f) }, { X(8.0f), Y(4.4f) },
+            { X(15.6f), Y(9.4f) }, { X(10.2f), Y(17.0f) }
+        };
+        c.FillPolygon(body, 4, fg);
+        c.DrawLine(X(7.0f), Y(9.7f), X(11.2f), Y(12.7f), cardBg, 1.6f);
+        break;
+    }
+    case IG_HIGHLIGHT: {
+        D2D1_POINT_2F body[] = {
+            { X(8.8f), Y(2.8f) }, { X(13.1f), Y(4.8f) },
+            { X(8.3f), Y(12.5f) }, { X(4.1f), Y(11.1f) }
+        };
+        c.FillPolygon(body, 4, fg);
+        D2D1_POINT_2F tip[] = {
+            { X(4.1f), Y(11.1f) }, { X(8.3f), Y(12.5f) },
+            { X(5.5f), Y(16.2f) }, { X(3.6f), Y(14.8f) }
+        };
+        c.FillPolygon(tip, 4, fg);
+        Color bar = swatch;
+        bar.a = 0.9f;
+        if (InkLuminance(swatch) > 0.82f) {
+            bar = fg;
+            bar.a = 0.38f;
+        }
+        c.DrawLine(X(4.5f), Y(16.4f), X(15.0f), Y(16.4f), bar, 2.2f);
+        break;
+    }
+    case IG_LINE: {
+        c.DrawLine(X(3.2f), Y(14.6f), X(14.8f), Y(3.4f), fg, 1.8f);
+        c.FillCircle(X(3.2f), Y(14.6f), 1.5f, fg);
+        c.FillCircle(X(14.8f), Y(3.4f), 1.5f, fg);
+        break;
+    }
+    case IG_ARROW: {
+        c.DrawLine(X(3.2f), Y(14.8f), X(14.8f), Y(3.4f), fg, 1.7f);
+        c.DrawLine(X(14.8f), Y(3.4f), X(8.9f), Y(3.8f), fg, 1.7f);
+        c.DrawLine(X(14.8f), Y(3.4f), X(14.4f), Y(9.2f), fg, 1.7f);
+        break;
+    }
+    case IG_RECT:
+        c.StrokeRound(X(3.0f), Y(4.0f), 12.0f, 10.0f, 2.0f, fg, 1.7f);
+        break;
+    case IG_ELLIPSE:
+        c.DrawEllipse(X(9.0f), Y(9.0f), 6.5f, 5.0f, fg, 1.7f);
+        break;
+    case IG_TEXT:
+        c.DrawText(L"T", x, y - 1.0f, 18.0f, 18.0f, 15.5f, fg, true, false,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        break;
+    case IG_MORE:
+        c.FillCircle(X(4.0f), Y(9.0f), 1.3f, fg);
+        c.FillCircle(X(9.0f), Y(9.0f), 1.3f, fg);
+        c.FillCircle(X(14.0f), Y(9.0f), 1.3f, fg);
+        break;
+    default:
+        break;
+    }
+}
+
+} // namespace
+
 void DocView::PaintInkToolbar(Canvas& c) {
     if (!inkMode_ || !CanAnnotate()) return;
     c.SetTranslateUi(true);
-    auto& p = c.palette();
-    float pad = 8, gap = 6, barH = 40;
-    const wchar_t* toolLabels[] = { L"笔", L"擦", L"线", L"箭", L"框", L"圆", L"字" };
+    const auto& p = c.palette();
+
+    const float margin = 12.0f;
+    const float padX = 11.0f, padY = 6.0f, chipH = 44.0f, chipGap = 3.0f;
+    const float rowGap = 6.0f, sepSpace = 5.0f, sepTotal = sepSpace * 2.0f + 1.0f;
+    const float barY = 10.0f;
+    const float viewW = c.widthDip();
+    const float maxCardW = std::max(240.0f, viewW - margin * 2.0f);
+
     int mask = (settings_ ? settings_->inkToolsVisible : Settings::DefaultInkTools) & 0x7F;
-    int visibleCount = 0, hiddenCount = 0;
+    int hiddenCount = 0;
     for (int i = 0; i < 7; i++) {
         if (i == 1) continue; // eraser is pinned and never hideable
-        if (mask & (1 << i)) visibleCount++;
-        else hiddenCount++;
+        if (!(mask & (1 << i))) hiddenCount++;
     }
     if (hiddenCount == 0) inkMoreOpen_ = false;
-    float toolArea = 0.0f;
-    toolArea += 28.0f + gap; // select
-    toolArea += 28.0f + gap; // eraser
-    toolArea += 28.0f + gap; // highlighter
-    toolArea += visibleCount * 28.0f;
-    if (visibleCount > 1) toolArea += (visibleCount - 1) * 3.0f;
-    if (hiddenCount > 0) toolArea += (visibleCount > 0 ? 3.0f : 0.0f) + 28.0f;
-    float colorArea = 0.0f;
-    int colorCount = (int)InkPalette().size();
-    for (int i = 0; i < colorCount; i++) colorArea += 22.0f;
-    if (colorCount > 1) colorArea += (colorCount - 1) * 2.0f;
-    float paletteArea = 28.0f + gap;
-    auto toolbarWidth = [&](float colors, float paletteBtn) {
-        return pad * 2 + toolArea + gap + colors + gap + paletteBtn + gap +
-               (24 + gap + 34 + gap + 24 + gap) + 34 + gap + 34 + gap + 44 + gap + 44;
+
+    const wchar_t* toolLabels[] = { L"画笔", L"橡皮", L"直线", L"箭头", L"矩形", L"椭圆", L"文本" };
+
+    struct ChipSpec {
+        int action = 0;
+        std::wstring label;
+        int glyph = -1;
     };
-    float barW = toolbarWidth(colorArea, paletteArea);
-    bool compact = barW > c.widthDip() - 16;
-    if (compact) {
-        colorArea = colorCount * 10.0f;
-        paletteArea = 24.0f;
-        barW = toolbarWidth(colorArea, paletteArea);
-    }
-    float barX = std::max(8.0f, (c.widthDip() - barW) / 2);
-    float barY = 12;
-    inkBarRect_ = { barX, barY, barW, barH };
-    inkMorePanel_ = DRect{};
-    inkButtons_.clear();
-
-    Color barBg = p.surface;
-    barBg.a = 0.97f;
-    c.FillRound(barX + 1, barY + 3, barW, barH, 10, HexColor(L"#000000", 0.12f));
-    c.FillRound(barX, barY, barW, barH, 10, barBg);
-    c.StrokeRound(barX, barY, barW, barH, 10, p.border);
-
-    float x = barX + pad;
-    auto button = [&](int action, float w, const std::wstring& label, bool active, bool enabled) {
-        DRect r{ x, barY + 5, w, barH - 10 };
-        inkButtons_.push_back({ r, action });
-        if (active) c.FillRound(r.x, r.y, r.w, r.h, 6, p.accentSoft);
-        else if (inkHover_ == action && enabled) c.FillRound(r.x, r.y, r.w, r.h, 6, p.hover);
-        Color fg = !enabled ? p.muted : (active ? p.accent : p.fg);
-        float fontSize = (label.size() == 1 && (label[0] == 0x21B6 || label[0] == 0x21B7))
-                             ? 17.0f : 11.5f;
-        c.DrawText(label, r.x, r.y, r.w, r.h, fontSize, fg, active, false,
-                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        x += w + gap;
+    struct InkUiItem {
+        int kind = 0;   // 0 chip, 1 colour swatch, 2 stroke preview, 3 text label
+        int action = 0;
+        int glyph = -1;
+        std::wstring label;
+        DRect rect{};
+        bool active = false;
+        bool enabled = true;
+        bool primary = false;
+        bool danger = false;
+        bool bold = false;
+        bool vertical = false;
+        bool menuCaret = false;
+        float fontSize = 11.5f;
+        Color color{};
     };
 
-    button(INK_SELECT, 28, L"", inkTool_ == INK_TOOL_SELECT, true);
-    {
-        DRect r = inkButtons_.back().rect;
-        Color fg = inkTool_ == INK_TOOL_SELECT ? p.accent : p.fg;
-        D2D1_POINT_2F pts[] = {
-            { r.x + 7, r.y + 6 }, { r.x + 7, r.y + 24 }, { r.x + 12, r.y + 19 },
-            { r.x + 16, r.y + 27 }, { r.x + 19, r.y + 25 }, { r.x + 15, r.y + 17 },
-            { r.x + 22, r.y + 17 }
-        };
-        c.FillPolygon(pts, 7, fg);
-    }
-    button(INK_ERASER, 28, L"", inkTool_ == INK_TOOL_ERASER, true);
-    {
-        DRect r = inkButtons_.back().rect;
-        Color body = inkTool_ == INK_TOOL_ERASER ? p.accent : p.fg;
-        D2D1_POINT_2F pts[] = {
-            { r.x + 8, r.y + 21 }, { r.x + 15, r.y + 7 },
-            { r.x + 26, r.y + 14 }, { r.x + 19, r.y + 28 }
-        };
-        c.FillPolygon(pts, 4, body);
-        c.DrawLine(r.x + 14, r.y + 24, r.x + 22, r.y + 28, p.surface, 2.0f);
-    }
-    button(INK_HIGHLIGHT, 28, L"荧", inkTool_ == INK_TOOL_HIGHLIGHT, true);
+    auto toolWidth = [&](const std::wstring& label) {
+        float tw = c.MeasureText(label, 10.5f, false, false, 1000.0f, false);
+        return std::max(34.0f, std::ceil(tw + 8.0f));
+    };
+    auto textWidth = [&](const std::wstring& label, bool bold, float fontSize) {
+        float tw = c.MeasureText(label, fontSize, bold, false, 1000.0f, false);
+        return std::max(36.0f, std::ceil(tw + 14.0f));
+    };
+    auto makeTool = [&](int action, const std::wstring& label, int glyph, bool active) {
+        InkUiItem it;
+        it.kind = 0;
+        it.action = action;
+        it.glyph = glyph;
+        it.label = label;
+        it.active = active;
+        it.bold = active;
+        it.vertical = true;
+        it.fontSize = 10.5f;
+        it.rect.w = toolWidth(label);
+        it.rect.h = chipH;
+        return it;
+    };
+    auto makeChip = [&](int action, const std::wstring& label, int glyph, bool active,
+                        bool enabled, bool primary = false, bool danger = false,
+                        float fontSize = 11.5f, bool bold = false) {
+        InkUiItem it;
+        it.kind = 0;
+        it.action = action;
+        it.glyph = glyph;
+        it.label = label;
+        it.active = active;
+        it.enabled = enabled;
+        it.primary = primary;
+        it.danger = danger;
+        it.fontSize = fontSize;
+        it.bold = bold || active;
+        it.rect.w = textWidth(label, it.bold, fontSize);
+        it.rect.h = chipH;
+        return it;
+    };
 
-    DRect moreButton{};
-    bool firstTool = true;
-    for (int i = 0; i < 7; i++) {
-        if (i == 1 || !(mask & (1 << i))) continue;
-        if (!firstTool) x += 3;
-        firstTool = false;
-        int action = INK_PEN + i;
-        DRect r{ x, barY + 5, 28, barH - 10 };
-        inkButtons_.push_back({ r, action });
-        bool active = inkTool_ == i;
-        if (active) c.FillRound(r.x, r.y, r.w, r.h, 6, p.accentSoft);
-        else if (inkHover_ == action) c.FillRound(r.x, r.y, r.w, r.h, 6, p.hover);
-        c.DrawText(toolLabels[i], r.x, r.y, r.w, r.h, 11.5f, active ? p.accent : p.fg,
-                   active, false, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        x += 28;
-    }
-    if (hiddenCount > 0) {
-        if (!firstTool) x += 3;
-        DRect r{ x, barY + 5, 28, barH - 10 };
-        inkButtons_.push_back({ r, INK_MORE });
-        moreButton = r;
-        bool active = inkMoreOpen_ || !(mask & (1 << inkTool_));
-        if (active) c.FillRound(r.x, r.y, r.w, r.h, 6, p.accentSoft);
-        else if (inkHover_ == INK_MORE) c.FillRound(r.x, r.y, r.w, r.h, 6, p.hover);
-        c.DrawText(L"⋯", r.x, r.y, r.w, r.h, 15, active ? p.accent : p.fg,
-                   false, false, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        x += 28;
-    }
-    x += gap;
+    // ---- groups: primary tools, shapes, overflow, colours, width, history ----
+    std::vector<std::vector<InkUiItem>> groups;
+    {
+        std::vector<InkUiItem> primary;
+        primary.push_back(makeTool(INK_SELECT, L"选择", IG_SELECT, inkTool_ == INK_TOOL_SELECT));
+        if (mask & (1 << 0))
+            primary.push_back(makeTool(INK_PEN, L"画笔", IG_PEN, inkTool_ == INK_TOOL_PEN));
+        primary.push_back(makeTool(INK_ERASER, L"橡皮", IG_ERASER, inkTool_ == INK_TOOL_ERASER));
+        primary.push_back(makeTool(INK_HIGHLIGHT, L"荧光笔", IG_HIGHLIGHT,
+                                   inkTool_ == INK_TOOL_HIGHLIGHT));
+        groups.push_back(primary);
 
-    for (int i = 0; i < (int)InkPalette().size(); i++) {
-        float cw = compact ? 10.0f : 22.0f;
-        float cg = compact ? 0.0f : 2.0f;
-        float ring = compact ? 5.0f : 9.0f;
-        float dot = compact ? 4.0f : 7.0f;
-        DRect r{ x, barY + 5, cw, barH - 10 };
-        inkButtons_.push_back({ r, INK_COLOR + i });
-        float cx = x + cw / 2, cy = barY + barH / 2;
-        if (i == inkColor_) c.FillCircle(cx, cy, ring, p.accent);
-        else if (inkHover_ == INK_COLOR + i) c.FillCircle(cx, cy, ring, p.hover);
-        if (i == 5) {
-            c.FillCircle(cx, cy, dot - 1, p.muted);
-            c.FillCircle(cx, cy, dot, InkPalette()[i]);
-        } else {
-            c.FillCircle(cx, cy, dot, InkPalette()[i]);
+        std::vector<InkUiItem> shapes;
+        for (int i = 2; i <= 6; i++) {
+            if (!(mask & (1 << i))) continue;
+            shapes.push_back(makeTool(INK_PEN + i, toolLabels[i], InkGlyphForTool(i),
+                                      inkTool_ == i));
         }
-        x += cw;
-        if (i + 1 < (int)InkPalette().size()) x += cg;
+        if (hiddenCount > 0) {
+            bool hiddenCurrent = inkTool_ >= 0 && inkTool_ <= 6 && inkTool_ != 1 &&
+                                 !(mask & (1 << inkTool_));
+            int moreGlyph = IG_MORE;
+            std::wstring moreLabel = L"更多";
+            bool caret = false;
+            if (hiddenCurrent) {
+                moreGlyph = InkGlyphForTool(inkTool_);
+                moreLabel = toolLabels[inkTool_];
+                caret = true;
+            }
+            InkUiItem more = makeTool(INK_MORE, moreLabel, moreGlyph,
+                                      inkMoreOpen_ || hiddenCurrent);
+            if (caret) {
+                more.menuCaret = true;
+                float tw = c.MeasureText(moreLabel, 10.5f, false, false, 1000.0f, false);
+                more.rect.w = std::max(34.0f, std::ceil(tw + 15.0f));
+            }
+            shapes.push_back(more);
+        }
+        if (!shapes.empty()) groups.push_back(shapes);
     }
-    x += gap;
     {
-        float pw = compact ? 24.0f : 28.0f;
-        DRect r{ x, barY + 5, pw, barH - 10 };
-        inkButtons_.push_back({ r, INK_PALETTE });
-        if (inkHover_ == INK_PALETTE) c.FillRound(r.x, r.y, r.w, r.h, 5, p.hover);
-        c.DrawText(L"调", r.x, r.y, r.w, r.h, 11.5f, p.fg, false, false,
-                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        x += pw + gap;
+        std::vector<InkUiItem> colors;
+        for (int i = 0; i < (int)InkPalette().size(); i++) {
+            InkUiItem sw;
+            sw.kind = 1;
+            sw.action = INK_COLOR + i;
+            sw.color = InkPalette()[(size_t)i];
+            sw.active = (i == inkColor_);
+            sw.rect.w = 30.0f;
+            sw.rect.h = chipH;
+            colors.push_back(sw);
+        }
+        colors.push_back(makeChip(INK_PALETTE, L"调色", -1, false, true));
+        groups.push_back(colors);
+    }
+    {
+        std::vector<InkUiItem> width;
+        InkUiItem minus = makeChip(INK_WIDTH_DOWN, L"−", -1, false, true, false, false, 17.0f);
+        minus.rect.w = 30.0f;
+        width.push_back(minus);
+        InkUiItem preview;
+        preview.kind = 2;
+        preview.rect.w = 40.0f;
+        preview.rect.h = chipH;
+        width.push_back(preview);
+        InkUiItem plus = makeChip(INK_WIDTH_UP, L"+", -1, false, true, false, false, 17.0f);
+        plus.rect.w = 30.0f;
+        width.push_back(plus);
+        groups.push_back(width);
+    }
+    {
+        bool hasContent = !Ink().strokes.empty() || !Ink().shapes.empty() || !Ink().texts.empty() ||
+                          !textHighlights_.empty() || !textHighlightPending_.empty() ||
+                          !pdfHighlights_.empty();
+        bool canUndo = !Ink().undo.empty();
+        bool canRedo = !Ink().redo.empty();
+        std::vector<InkUiItem> actions;
+        actions.push_back(makeChip(INK_UNDO, L"撤销", -1, false, canUndo));
+        actions.push_back(makeChip(INK_REDO, L"重做", -1, false, canRedo));
+        actions.push_back(makeChip(INK_CLEAR, L"清空", -1, false, hasContent, false, true));
+        InkUiItem done = makeChip(INK_DONE, L"完成", -1, false, true, true, false, 12.0f, true);
+        done.bold = true;
+        actions.push_back(done);
+        groups.push_back(actions);
     }
 
-    auto widthButton = [&](int action, float w, const std::wstring& label) {
-        DRect r{ x, barY + 5, w, barH - 10 };
-        inkButtons_.push_back({ r, action });
-        if (inkHover_ == action) c.FillRound(r.x, r.y, r.w, r.h, 5, p.hover);
-        c.DrawText(label, r.x, r.y, r.w, r.h, 13, p.fg, false, false,
-                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        x += w + gap;
+    auto groupNaturalW = [&](const std::vector<InkUiItem>& g) {
+        float w = 0;
+        for (size_t i = 0; i < g.size(); i++) {
+            w += g[i].rect.w;
+            if (i + 1 < g.size()) w += chipGap;
+        }
+        return w;
     };
-    widthButton(INK_WIDTH_DOWN, 24, L"−");
-    {
-        DRect r{ x, barY + 5, 34, barH - 10 };
-        inkButtons_.push_back({ r, 0 });
-        c.DrawLine(x + 7, barY + barH / 2, x + 27, barY + barH / 2,
-                   InkPalette()[(size_t)inkColor_], Clampf(inkWidth_, 1.0f, 10.0f));
-        x += 34 + gap;
+    float natural = 0;
+    for (size_t gi = 0; gi < groups.size(); gi++) {
+        if (gi > 0) natural += sepTotal;
+        natural += groupNaturalW(groups[gi]);
     }
-    widthButton(INK_WIDTH_UP, 24, L"+");
+    float cardW = std::min(maxCardW, natural + padX * 2.0f);
+    cardW = std::max(cardW, std::min(maxCardW, 260.0f));
+    float barX = std::max(margin, (viewW - cardW) / 2.0f);
+    if (barX + cardW > viewW - margin) barX = std::max(0.0f, viewW - margin - cardW);
+    const float rowStart = barX + padX;
+    const float rowEnd = barX + cardW - padX;
+    const float contentW = std::max(80.0f, rowEnd - rowStart);
 
-    button(INK_UNDO, 34, L"↶", false, !Ink().undo.empty());
-    button(INK_REDO, 34, L"↷", false, !Ink().redo.empty());
-    bool hasContent = !Ink().strokes.empty() || !Ink().shapes.empty() || !Ink().texts.empty() ||
-                      !textHighlights_.empty() || !textHighlightPending_.empty() ||
-                      !pdfHighlights_.empty();
-    button(INK_CLEAR, 44, L"清空", false, hasContent);
-    button(INK_DONE, 44, L"完成", true, true);
-
+    inkButtons_.clear();
+    inkMorePanel_ = DRect{};
     inkSelectionBarRect_ = DRect{};
+
+    std::vector<InkUiItem> mainItems;
+    std::vector<DRect> vSeps;
+    DRect moreRect{};
+    float xx = rowStart;
+    float yy = barY + padY;
+    auto lineBreak = [&] {
+        xx = rowStart;
+        yy += chipH + rowGap;
+    };
+
+    // Single-row Edge-style bar when it fits; groups wrap cleanly otherwise.
+    for (const auto& g : groups) {
+        if (g.empty()) continue;
+        if (xx > rowStart + 0.5f) {
+            if (xx + sepTotal + g[0].rect.w > rowEnd + 0.5f) {
+                lineBreak();
+            } else {
+                vSeps.push_back({ xx + sepSpace, yy, 1.0f, chipH });
+                xx += sepTotal;
+            }
+        }
+        for (const auto& orig : g) {
+            InkUiItem it = orig;
+            float w = it.rect.w;
+            if (xx > rowStart + 0.5f && xx + w > rowEnd + 0.5f) lineBreak();
+            it.rect.x = xx;
+            it.rect.y = yy;
+            it.rect.h = chipH;
+            if (it.action == INK_MORE) moreRect = it.rect;
+            mainItems.push_back(it);
+            if (it.action) inkButtons_.push_back({ it.rect, it.action });
+            xx += w + chipGap;
+        }
+        if (xx > rowStart + 0.5f) xx -= chipGap;
+    }
+    float barH = (yy - barY) + chipH + padY;
+    inkBarRect_ = { barX, barY, cardW, barH };
+
+    Color cardBg = p.paperBg;
+    cardBg.a = 0.99f;
+    auto drawCard = [&](const DRect& r, float radius) {
+        Color shadow = p.paperShadow;
+        Color soft = shadow;
+        soft.a *= 0.45f;
+        c.FillRound(r.x - 1.0f, r.y + 1.0f, r.w + 2.0f, r.h + 2.0f, radius + 1.0f, soft);
+        c.FillRound(r.x, r.y + 2.0f, r.w, r.h, radius, shadow);
+        c.FillRound(r.x, r.y, r.w, r.h, radius, cardBg);
+        c.StrokeRound(r.x + 0.5f, r.y + 0.5f, r.w - 1.0f, r.h - 1.0f, radius,
+                      p.paperBorder, 1.0f);
+    };
+    auto paintItem = [&](const InkUiItem& it) {
+        const DRect& r = it.rect;
+        if (it.kind == 3) {
+            c.DrawText(it.label, r.x, r.y, r.w + 2.0f, r.h, 10.5f, p.muted, false, false,
+                       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            return;
+        }
+        if (it.kind == 2) {
+            c.FillRound(r.x, r.y + 3.0f, r.w, r.h - 6.0f, 7.0f, p.surface);
+            float cy = r.y + r.h / 2.0f;
+            Color stroke = InkPalette().empty() || inkColor_ < 0 ||
+                                   inkColor_ >= (int)InkPalette().size()
+                               ? p.fg : InkPalette()[(size_t)inkColor_];
+            float th = Clampf(inkWidth_, 1.0f, 10.0f);
+            if (InkLuminance(stroke) > 0.82f)
+                c.DrawLine(r.x + 6.0f, cy, r.x + r.w - 6.0f, cy, p.border, th + 2.0f);
+            c.DrawLine(r.x + 6.0f, cy, r.x + r.w - 6.0f, cy, stroke, th);
+            return;
+        }
+        bool hover = it.enabled && inkHover_ == it.action;
+        if (it.kind == 1) {
+            float cx = r.x + r.w / 2.0f;
+            float cy = r.y + r.h / 2.0f;
+            if (hover) c.FillCircle(cx, cy, 14.0f, p.hover);
+            if (it.active) {
+                c.FillCircle(cx, cy, 12.0f, p.accentSoft);
+                c.DrawEllipse(cx, cy, 11.0f, 11.0f, p.accent, 2.0f);
+            }
+            if (InkLuminance(it.color) > 0.86f) {
+                c.FillCircle(cx, cy, 8.0f, p.paperBg);
+                c.FillCircle(cx, cy, 7.5f, it.color);
+                c.DrawEllipse(cx, cy, 7.5f, 7.5f, p.border, 1.0f);
+            } else {
+                c.FillCircle(cx, cy, 7.5f, it.color);
+                if (p.dark && InkLuminance(it.color) < 0.22f)
+                    c.DrawEllipse(cx, cy, 7.5f, 7.5f, Color(1.0f, 1.0f, 1.0f, 0.22f), 1.0f);
+            }
+            return;
+        }
+        // Chip button.
+        if (it.primary) {
+            c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f, p.accent);
+            if (hover)
+                c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f,
+                            Color(1.0f, 1.0f, 1.0f, 0.14f));
+            c.DrawText(it.label, r.x, r.y, r.w, r.h, it.fontSize, Color(1, 1, 1, 1),
+                       true, false, DWRITE_TEXT_ALIGNMENT_CENTER,
+                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            return;
+        }
+        if (it.enabled && it.active)
+            c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f, p.accentSoft);
+        else if (hover)
+            c.FillRound(r.x, r.y + 2.0f, r.w, r.h - 4.0f, 8.0f,
+                        it.danger ? p.dangerSoft : p.hover);
+        Color fg = !it.enabled ? p.muted
+                               : (it.active ? p.accent : (it.danger && hover ? p.danger : p.fg));
+        if (!it.enabled) fg.a = 0.42f;
+        if (it.vertical) {
+            float ix = r.x + (r.w - 18.0f) / 2.0f;
+            DrawInkGlyph(c, it.glyph, ix, r.y + 4.0f, fg, cardBg, it.color);
+            if (it.menuCaret) {
+                c.DrawText(it.label, r.x, r.y + 24.0f, r.w - 7.0f, 16.0f, 10.5f, fg,
+                           it.bold, false, DWRITE_TEXT_ALIGNMENT_CENTER,
+                           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                float cx = r.x + r.w - 7.0f;
+                float cy = r.y + 29.5f;
+                c.DrawLine(cx - 2.2f, cy, cx, cy + 2.2f, fg, 1.3f);
+                c.DrawLine(cx, cy + 2.2f, cx + 2.2f, cy, fg, 1.3f);
+            } else {
+                c.DrawText(it.label, r.x, r.y + 24.0f, r.w, 16.0f, 10.5f, fg,
+                           it.bold, false, DWRITE_TEXT_ALIGNMENT_CENTER,
+                           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            }
+            return;
+        }
+        c.DrawText(it.label, r.x, r.y, r.w, r.h, it.fontSize, fg, it.bold, false,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    };
+
+    drawCard(inkBarRect_, 12.0f);
+    for (const auto& s : vSeps) c.FillRect(s.x, s.y + 9.0f, 1.0f, s.h - 18.0f, p.paperBorder);
+    for (const auto& it : mainItems) paintItem(it);
+
+    // ---- contextual selection actions ----
     if (inkTool_ == INK_TOOL_SELECT && (!inkSelection_.empty() || inkClipboardValid_)) {
-        float bw = 6 * 48.0f + 16.0f, bh = 34.0f;
-        float bx = std::max(8.0f, (c.widthDip() - bw) / 2);
-        float by = barY + barH + 6;
-        inkSelectionBarRect_ = { bx, by, bw, bh };
-        c.FillRound(bx + 1, by + 2, bw, bh, 8, HexColor(L"#000000", 0.12f));
-        c.FillRound(bx, by, bw, bh, 8, barBg);
-        c.StrokeRound(bx, by, bw, bh, 8, p.border);
-        struct SelAction { int action; const wchar_t* label; bool enabled; };
+        struct SelSpec {
+            int action;
+            const wchar_t* label;
+            bool enabled;
+            bool danger;
+        };
         bool hasGroup = false;
         for (auto& ref : inkSelection_) if (InkGroupOf(ref) != 0) { hasGroup = true; break; }
-        SelAction actions[] = {
-            { INK_COPY, L"复制", !inkSelection_.empty() },
-            { INK_PASTE, L"粘贴", inkClipboardValid_ },
-            { INK_GROUP, L"组合", inkSelection_.size() >= 2 },
-            { INK_UNGROUP, L"拆组", hasGroup },
-            { INK_ROTATE, L"旋转", !inkSelection_.empty() },
-            { INK_DELETE, L"删除", !inkSelection_.empty() }
+        bool hasSel = !inkSelection_.empty();
+        SelSpec specs[] = {
+            { INK_COPY, L"复制", hasSel, false },
+            { INK_PASTE, L"粘贴", inkClipboardValid_, false },
+            { INK_GROUP, L"组合", inkSelection_.size() >= 2, false },
+            { INK_UNGROUP, L"拆组", hasGroup, false },
+            { INK_ROTATE, L"旋转", hasSel, false },
+            { INK_DELETE, L"删除", hasSel, true }
         };
+        std::wstring countLabel = L"已选 " + std::to_wstring(inkSelection_.size()) + L" 项";
+        float countW = hasSel ? c.MeasureText(countLabel, 12.0f, false, false, 1000.0f, false) : 0.0f;
+        const float sPadX = 10.0f, sPadY = 5.0f, sChipH = 34.0f, sGap = 4.0f;
+        float avail = std::max(240.0f, std::min(680.0f, viewW - margin * 2.0f));
+        float fixedW = sPadX * 2.0f + (hasSel ? countW + 12.0f + 1.0f + 10.0f : 0.0f) + 5.0f * sGap;
+        float btnW = 52.0f;
+        if (fixedW + 6.0f * btnW > avail) btnW = std::max(36.0f, (avail - fixedW) / 6.0f);
+        float selW = std::min(fixedW + 6.0f * btnW, std::max(120.0f, viewW - margin * 2.0f));
+        float bx = std::max(margin, (viewW - selW) / 2.0f);
+        float by = inkBarRect_.y + inkBarRect_.h + 8.0f;
+        float selH = sChipH + sPadY * 2.0f;
+        inkSelectionBarRect_ = { bx, by, selW, selH };
+        drawCard(inkSelectionBarRect_, 10.0f);
+        float cx = bx + sPadX;
+        float cy = by + sPadY;
+        if (hasSel) {
+            c.DrawText(countLabel, cx, cy, countW + 2.0f, sChipH, 12.0f, p.muted, false, false,
+                       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            cx += countW + 12.0f;
+            c.FillRect(cx, cy + 8.0f, 1.0f, sChipH - 16.0f, p.paperBorder);
+            cx += 1.0f + 10.0f;
+        }
         for (int i = 0; i < 6; i++) {
-            DRect r{ bx + 8 + i * 48.0f, by + 4, 44, bh - 8 };
-            if (actions[i].enabled) inkButtons_.push_back({ r, actions[i].action });
-            bool active = inkHover_ == actions[i].action && actions[i].enabled;
-            if (active) c.FillRound(r.x, r.y, r.w, r.h, 5, p.hover);
-            Color fg = actions[i].enabled ? p.fg : p.muted;
-            if (!actions[i].enabled) fg.a = 0.45f;
-            c.DrawText(actions[i].label, r.x, r.y, r.w, r.h, 11.0f,
-                       fg, false, false,
-                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            InkUiItem it;
+            it.kind = 0;
+            it.action = specs[i].action;
+            it.label = specs[i].label;
+            it.enabled = specs[i].enabled;
+            it.danger = specs[i].danger;
+            it.fontSize = 12.0f;
+            it.rect = { cx, cy, btnW, sChipH };
+            if (it.enabled) inkButtons_.push_back({ it.rect, it.action });
+            paintItem(it);
+            cx += btnW + sGap;
         }
     }
 
+    // ---- overflow panel for tools hidden from the main row ----
     if (inkMoreOpen_ && hiddenCount > 0) {
-        float itemW = 34, panelW = hiddenCount * itemW + 8, panelH = 38;
-        float px = 8.0f;
-        if (moreButton.w > 0) {
-            // Anchor under the "..." button, then clamp back into the toolbar
-            // width; if there is no room, fall back to the far left.
-            px = moreButton.x + (moreButton.w - panelW) / 2;
-            px = std::min(px, c.widthDip() - panelW - 8);
-            px = std::max(8.0f, px);
-        }
-        float py = barY + barH + 6;
-        inkMorePanel_ = { px, py, panelW, panelH };
-        c.FillRound(px + 1, py + 2, panelW, panelH, 8, HexColor(L"#000000", 0.12f));
-        c.FillRound(px, py, panelW, panelH, 8, barBg);
-        c.StrokeRound(px, py, panelW, panelH, 8, p.border);
-        int j = 0;
+        struct HiddenTool {
+            int action;
+            std::wstring label;
+            int glyph;
+            bool active;
+        };
+        std::vector<HiddenTool> hidden;
         for (int i = 0; i < 7; i++) {
             if (i == 1 || (mask & (1 << i))) continue;
-            DRect r{ px + 4 + j * itemW, py + 5, 28, 28 };
-            inkButtons_.push_back({ r, INK_PEN + i });
-            bool active = inkTool_ == i;
-            if (active) c.FillRound(r.x, r.y, r.w, r.h, 6, p.accentSoft);
-            else if (inkHover_ == INK_PEN + i) c.FillRound(r.x, r.y, r.w, r.h, 6, p.hover);
-            c.DrawText(toolLabels[i], r.x, r.y, r.w, r.h, 11.5f, active ? p.accent : p.fg,
-                       active, false, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-            j++;
+            hidden.push_back({ INK_PEN + i, toolLabels[i], InkGlyphForTool(i), inkTool_ == i });
+        }
+        std::vector<float> widths(hidden.size());
+        for (size_t i = 0; i < hidden.size(); i++) widths[i] = toolWidth(hidden[i].label);
+        const float panelPad = 12.0f, capH = 18.0f, pGap = chipGap, pRowGap = 6.0f;
+        float maxPanelW = std::max(220.0f, viewW - margin * 2.0f);
+        float rowLimit = std::min(560.0f, maxPanelW - panelPad * 2.0f);
+        std::vector<std::vector<int>> rows;
+        std::vector<int> cur;
+        float curW = 0;
+        for (size_t i = 0; i < hidden.size(); i++) {
+            if (!cur.empty() && curW + pGap + widths[i] > rowLimit) {
+                rows.push_back(cur);
+                cur.clear();
+                curW = 0;
+            }
+            if (!cur.empty()) curW += pGap;
+            cur.push_back((int)i);
+            curW += widths[i];
+        }
+        if (!cur.empty()) rows.push_back(cur);
+        float maxRowW = 0;
+        for (const auto& row : rows) {
+            float rw = 0;
+            for (size_t i = 0; i < row.size(); i++) {
+                if (i > 0) rw += pGap;
+                rw += widths[(size_t)row[i]];
+            }
+            maxRowW = std::max(maxRowW, rw);
+        }
+        float panelW = std::min(maxPanelW, maxRowW + panelPad * 2.0f);
+        float panelH = panelPad + capH + 6.0f + rows.size() * chipH +
+                       (rows.size() > 1 ? (rows.size() - 1) * pRowGap : 0.0f) + panelPad;
+        float px = moreRect.w > 0 ? moreRect.x + (moreRect.w - panelW) / 2.0f : margin;
+        px = std::clamp(px, margin, std::max(margin, viewW - margin - panelW));
+        float py = inkBarRect_.y + inkBarRect_.h + 8.0f;
+        if (py + panelH > c.heightDip() - 8.0f)
+            py = std::max(8.0f, inkBarRect_.y - panelH - 8.0f);
+        inkMorePanel_ = { px, py, panelW, panelH };
+        drawCard(inkMorePanel_, 12.0f);
+        c.DrawText(L"更多工具", px + panelPad, py + panelPad, panelW - panelPad * 2.0f, capH,
+                   10.5f, p.muted, true, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        float cy = py + panelPad + capH + 6.0f;
+        for (const auto& row : rows) {
+            float cx = px + panelPad;
+            for (int idx : row) {
+                const HiddenTool& h = hidden[(size_t)idx];
+                InkUiItem it = makeTool(h.action, h.label, h.glyph, h.active);
+                it.rect = { cx, cy, widths[(size_t)idx], chipH };
+                inkButtons_.push_back({ it.rect, it.action });
+                paintItem(it);
+                cx += widths[(size_t)idx] + pGap;
+            }
+            cy += chipH + pRowGap;
         }
     }
 }

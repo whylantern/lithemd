@@ -183,7 +183,7 @@ struct Settings {
     static constexpr int MaxWheelStep = 10;
     static constexpr size_t MaxRecent = 500;
     static constexpr size_t MaxWorkspaceHistory = 20;
-    static constexpr int DefaultInkTools = 87; // pen, eraser, line, rectangle, text
+    static constexpr int DefaultInkTools = 0x7F; // all annotation tools visible
     int inkToolsVisible = DefaultInkTools;
     int canvasWidth = 2048;
     int canvasHeight = 2048;

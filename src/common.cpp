@@ -1964,6 +1964,10 @@ Settings Settings::Load() {
         s.tutorialState[L"lithemd.getStarted"] = legacyTutorialDone;
     }
     if (!themeLoaded) s.theme = s.dark ? L"dark" : L"blue";
+    // The old crowded palette hid arrow and ellipse under More (mask 87).
+    // The single-row palette fits every tool, so upgrade that legacy default
+    // once; any other explicit selection is preserved.
+    if (s.inkToolsVisible == 87) s.inkToolsVisible = Settings::DefaultInkTools;
     s.Clamp();
     if (!FileExists(s.configPath)) s.Save();
     return s;
