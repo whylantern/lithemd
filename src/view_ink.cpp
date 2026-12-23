@@ -15,6 +15,7 @@
 #include <windowsx.h>
 
 namespace {
+constexpr float kInkPageRefWidth = 1000.0f;
 float DistanceToSegment(float px, float py, float ax, float ay, float bx, float by) {
     float dx = bx - ax, dy = by - ay;
     float len2 = dx * dx + dy * dy;
@@ -240,6 +241,11 @@ void DocView::ClearAnnotations() {
     hoverCommentId_ = 0;
     commentIcons_.clear();
     inkLayers_.clear();
+    hasPendingLegacyPagedInk_ = false;
+    pendingLegacyPagedInk_ = InkLayer{};
+    inkActivePage_ = -1;
+    inkSelectionPage_ = -1;
+    inkEditPage_ = -1;
     pageHighlights_.clear();
     textHighlights_.clear();
     textHighlightPending_.clear();
@@ -279,23 +285,17 @@ bool DocView::SaveNotes(std::wstring* error) {
     if (inkEdit_) InkCommitText();
     if (inkDrawing_ || inkFreehandActive_ || inkShapeDrawing_ || textHighlighting_) InkEnd();
 
-    JNode root = NoteObject();
-    root.members.emplace_back(L"version", NoteInt(1));
-    root.members.emplace_back(L"document", NoteString(AbsolutePath(doc_->path)));
-
-    JNode layers = NoteObject();
-    for (auto& entry : inkLayers_) {
-        auto& layer = entry.second;
-        if (layer.strokes.empty() && layer.shapes.empty() && layer.texts.empty()) continue;
+    auto buildLayerNode = [&](const DocView::InkLayer& layer, float posX, float posY,
+                              float sizeScale) -> JNode {
         JNode layerNode = NoteObject();
         JNode strokes = NoteArray();
         for (auto& s : layer.strokes) {
             JNode n = NoteObject();
             JNode points = NoteArray();
-            for (auto& p : s.points) points.items.push_back(NotePoint(p));
+            for (auto& p : s.points) points.items.push_back(NotePoint({ p.x * posX, p.y * posY }));
             n.members.emplace_back(L"points", points);
             n.members.emplace_back(L"color", NoteColor(s.color));
-            n.members.emplace_back(L"width", NoteNumber(s.width));
+            n.members.emplace_back(L"width", NoteNumber(s.width * sizeScale));
             n.members.emplace_back(L"group", NoteInt(s.group));
             if (s.highlighter) n.members.emplace_back(L"highlighter", NoteBool(true));
             strokes.items.push_back(std::move(n));
@@ -304,10 +304,10 @@ bool DocView::SaveNotes(std::wstring* error) {
         for (auto& s : layer.shapes) {
             JNode n = NoteObject();
             n.members.emplace_back(L"kind", NoteInt(s.kind));
-            n.members.emplace_back(L"a", NotePoint(s.a));
-            n.members.emplace_back(L"b", NotePoint(s.b));
+            n.members.emplace_back(L"a", NotePoint({ s.a.x * posX, s.a.y * posY }));
+            n.members.emplace_back(L"b", NotePoint({ s.b.x * posX, s.b.y * posY }));
             n.members.emplace_back(L"color", NoteColor(s.color));
-            n.members.emplace_back(L"width", NoteNumber(s.width));
+            n.members.emplace_back(L"width", NoteNumber(s.width * sizeScale));
             n.members.emplace_back(L"rotation", NoteNumber(s.rotation));
             n.members.emplace_back(L"group", NoteInt(s.group));
             shapes.items.push_back(std::move(n));
@@ -315,13 +315,13 @@ bool DocView::SaveNotes(std::wstring* error) {
         JNode texts = NoteArray();
         for (auto& t : layer.texts) {
             JNode n = NoteObject();
-            n.members.emplace_back(L"at", NotePoint(t.at));
+            n.members.emplace_back(L"at", NotePoint({ t.at.x * posX, t.at.y * posY }));
             n.members.emplace_back(L"text", NoteString(t.text));
             n.members.emplace_back(L"color", NoteColor(t.color));
-            n.members.emplace_back(L"size", NoteNumber(t.size));
+            n.members.emplace_back(L"size", NoteNumber(t.size * sizeScale));
             n.members.emplace_back(L"rotation", NoteNumber(t.rotation));
             n.members.emplace_back(L"group", NoteInt(t.group));
-            if (t.width > 0.001f) n.members.emplace_back(L"width", NoteNumber(t.width));
+            if (t.width > 0.001f) n.members.emplace_back(L"width", NoteNumber(t.width * sizeScale));
             if (!t.font.empty()) n.members.emplace_back(L"font", NoteString(t.font));
             if (t.bold) n.members.emplace_back(L"bold", NoteBool(true));
             if (t.italic) n.members.emplace_back(L"italic", NoteBool(true));
@@ -331,12 +331,35 @@ bool DocView::SaveNotes(std::wstring* error) {
             if (t.border) n.members.emplace_back(L"border", NoteBool(true));
             texts.items.push_back(std::move(n));
         }
-        layerNode.members.emplace_back(L"strokes", strokes);
-        layerNode.members.emplace_back(L"shapes", shapes);
-        layerNode.members.emplace_back(L"texts", texts);
-        layers.members.emplace_back(std::to_wstring(entry.first), std::move(layerNode));
+        layerNode.members.emplace_back(L"strokes", std::move(strokes));
+        layerNode.members.emplace_back(L"shapes", std::move(shapes));
+        layerNode.members.emplace_back(L"texts", std::move(texts));
+        return layerNode;
+    };
+
+    JNode root = NoteObject();
+    root.members.emplace_back(L"version", NoteInt(2));
+    root.members.emplace_back(L"document", NoteString(AbsolutePath(doc_->path)));
+
+    JNode layers = NoteObject();
+    JNode pagedInk = NoteObject();
+    for (auto& entry : inkLayers_) {
+        auto& layer = entry.second;
+        if (layer.strokes.empty() && layer.shapes.empty() && layer.texts.empty()) continue;
+        if (entry.first < 0) {
+            int page = -entry.first - 1;
+            float refH = PageInkRefHeight(page);
+            if (refH <= 0.001f) refH = kInkPageRefWidth;
+            JNode layerNode = buildLayerNode(layer, 1.0f / kInkPageRefWidth, 1.0f / refH,
+                                            1.0f / kInkPageRefWidth);
+            pagedInk.members.emplace_back(std::to_wstring(page), std::move(layerNode));
+        } else {
+            JNode layerNode = buildLayerNode(layer, 1.0f, 1.0f, 1.0f);
+            layers.members.emplace_back(std::to_wstring(entry.first), std::move(layerNode));
+        }
     }
     root.members.emplace_back(L"layers", std::move(layers));
+    root.members.emplace_back(L"pagedInk", std::move(pagedInk));
 
     JNode highlights = NoteObject();
     for (auto& entry : pageHighlights_) {
@@ -433,79 +456,125 @@ bool DocView::LoadNotes(std::wstring* error) {
         return false;
     }
 
+    auto parseLayerNode = [&](const JNode& node, float posX, float posY,
+                              float sizeScale) -> InkLayer {
+        InkLayer layer;
+        if (auto* strokes = node.Get(L"strokes"); strokes && strokes->kind == JKind::Array) {
+            for (auto& sn : strokes->items) {
+                if (sn.kind != JKind::Object) continue;
+                InkStroke s;
+                if (auto* points = sn.Get(L"points"); points && points->kind == JKind::Array) {
+                    for (auto& pn : points->items) {
+                        InkPoint p;
+                        if (ReadPoint(&pn, p)) {
+                            p.x *= posX;
+                            p.y *= posY;
+                            s.points.push_back(p);
+                        }
+                    }
+                }
+                if (s.points.empty()) continue;
+                if (auto* c = sn.Get(L"color")) ReadColor(c, s.color);
+                if (auto* w = sn.Get(L"width")) ReadNumber(w, s.width);
+                if (auto* g = sn.Get(L"group")) ReadInt(g, s.group);
+                if (auto* h = sn.Get(L"highlighter"); h && h->kind == JKind::Bool)
+                    s.highlighter = h->boolean;
+                s.width *= sizeScale;
+                layer.groupSeq = std::max(layer.groupSeq, s.group + 1);
+                layer.strokes.push_back(std::move(s));
+            }
+        }
+        if (auto* shapes = node.Get(L"shapes"); shapes && shapes->kind == JKind::Array) {
+            for (auto& sn : shapes->items) {
+                if (sn.kind != JKind::Object) continue;
+                InkShape s;
+                if (auto* k = sn.Get(L"kind")) ReadInt(k, s.kind);
+                if (auto* a = sn.Get(L"a")) {
+                    if (ReadPoint(a, s.a)) { s.a.x *= posX; s.a.y *= posY; }
+                }
+                if (auto* b = sn.Get(L"b")) {
+                    if (ReadPoint(b, s.b)) { s.b.x *= posX; s.b.y *= posY; }
+                }
+                if (auto* c = sn.Get(L"color")) ReadColor(c, s.color);
+                if (auto* w = sn.Get(L"width")) ReadNumber(w, s.width);
+                if (auto* r = sn.Get(L"rotation")) ReadNumber(r, s.rotation);
+                if (auto* g = sn.Get(L"group")) ReadInt(g, s.group);
+                s.width *= sizeScale;
+                layer.groupSeq = std::max(layer.groupSeq, s.group + 1);
+                layer.shapes.push_back(std::move(s));
+            }
+        }
+        if (auto* texts = node.Get(L"texts"); texts && texts->kind == JKind::Array) {
+            for (auto& tn : texts->items) {
+                if (tn.kind != JKind::Object) continue;
+                InkText t;
+                if (auto* a = tn.Get(L"at")) {
+                    if (ReadPoint(a, t.at)) { t.at.x *= posX; t.at.y *= posY; }
+                }
+                if (auto* v = tn.Get(L"text"); v && v->kind == JKind::String) t.text = v->str;
+                if (auto* c = tn.Get(L"color")) ReadColor(c, t.color);
+                if (auto* sz = tn.Get(L"size")) ReadNumber(sz, t.size);
+                if (auto* r = tn.Get(L"rotation")) ReadNumber(r, t.rotation);
+                if (auto* g = tn.Get(L"group")) ReadInt(g, t.group);
+                if (auto* w = tn.Get(L"width")) ReadNumber(w, t.width);
+                if (auto* f = tn.Get(L"font"); f && f->kind == JKind::String) t.font = f->str;
+                if (auto* b = tn.Get(L"bold"); b && b->kind == JKind::Bool) t.bold = b->boolean;
+                if (auto* i = tn.Get(L"italic"); i && i->kind == JKind::Bool) t.italic = i->boolean;
+                if (auto* u = tn.Get(L"underline"); u && u->kind == JKind::Bool) t.underline = u->boolean;
+                if (auto* a = tn.Get(L"align")) ReadInt(a, t.align);
+                if (auto* bg = tn.Get(L"bgAlpha")) ReadNumber(bg, t.bgAlpha);
+                if (auto* br = tn.Get(L"border"); br && br->kind == JKind::Bool) t.border = br->boolean;
+                t.size *= sizeScale;
+                if (t.width > 0.001f) t.width *= sizeScale;
+                t.align = std::clamp(t.align, 0, 2);
+                t.width = std::max(0.0f, t.width);
+                t.bgAlpha = Clampf(t.bgAlpha, 0.0f, 0.6f);
+                if (t.text.empty()) continue;
+                layer.groupSeq = std::max(layer.groupSeq, t.group + 1);
+                layer.texts.push_back(std::move(t));
+            }
+        }
+        return layer;
+    };
+
     inkLayers_.clear();
+    hasPendingLegacyPagedInk_ = false;
+    pendingLegacyPagedInk_ = InkLayer{};
+    inkActivePage_ = -1;
+    inkSelectionPage_ = -1;
+    inkEditPage_ = -1;
     pageHighlights_.clear();
     textHighlights_.clear();
     inkSelection_.clear();
     nextHighlightId_ = 1;
+    if (auto* pagedInk = root.Get(L"pagedInk"); pagedInk && pagedInk->kind == JKind::Object && paged_) {
+        for (auto& entry : pagedInk->members) {
+            wchar_t* end = nullptr;
+            long page = wcstol(entry.first.c_str(), &end, 10);
+            if (!end || end == entry.first.c_str()) continue;
+            if (page < 0 || page >= paged_->PageCount()) continue;
+            float refH = PageInkRefHeight((int)page);
+            if (refH <= 0.001f) refH = kInkPageRefWidth;
+            InkLayer layer = parseLayerNode(entry.second, kInkPageRefWidth, refH,
+                                            kInkPageRefWidth);
+            inkLayers_[PagedInkKey((int)page)] = std::move(layer);
+        }
+    }
     if (auto* layers = root.Get(L"layers"); layers && layers->kind == JKind::Object) {
         for (auto& entry : layers->members) {
             wchar_t* end = nullptr;
             long key = wcstol(entry.first.c_str(), &end, 10);
             if (!end || end == entry.first.c_str()) continue;
-            InkLayer layer;
-            if (auto* strokes = entry.second.Get(L"strokes"); strokes && strokes->kind == JKind::Array) {
-                for (auto& sn : strokes->items) {
-                    if (sn.kind != JKind::Object) continue;
-                    InkStroke s;
-                    if (auto* points = sn.Get(L"points"); points && points->kind == JKind::Array) {
-                        for (auto& pn : points->items) {
-                            InkPoint p;
-                            if (ReadPoint(&pn, p)) s.points.push_back(p);
-                        }
-                    }
-                    if (s.points.empty()) continue;
-                    if (auto* c = sn.Get(L"color")) ReadColor(c, s.color);
-                    if (auto* w = sn.Get(L"width")) ReadNumber(w, s.width);
-                    if (auto* g = sn.Get(L"group")) ReadInt(g, s.group);
-                    if (auto* h = sn.Get(L"highlighter"); h && h->kind == JKind::Bool)
-                        s.highlighter = h->boolean;
-                    layer.groupSeq = std::max(layer.groupSeq, s.group + 1);
-                    layer.strokes.push_back(std::move(s));
-                }
+            if (key < 0) continue;
+            InkLayer layer = parseLayerNode(entry.second, 1.0f, 1.0f, 1.0f);
+            if (paged_ && key == 4) {
+                // Legacy v1 paged ink used layout-dependent content coordinates.
+                // Defer migration until the view has its real client width.
+                pendingLegacyPagedInk_ = std::move(layer);
+                hasPendingLegacyPagedInk_ = true;
+            } else {
+                inkLayers_[(int)key] = std::move(layer);
             }
-            if (auto* shapes = entry.second.Get(L"shapes"); shapes && shapes->kind == JKind::Array) {
-                for (auto& sn : shapes->items) {
-                    if (sn.kind != JKind::Object) continue;
-                    InkShape s;
-                    if (auto* k = sn.Get(L"kind")) ReadInt(k, s.kind);
-                    if (auto* a = sn.Get(L"a")) ReadPoint(a, s.a);
-                    if (auto* b = sn.Get(L"b")) ReadPoint(b, s.b);
-                    if (auto* c = sn.Get(L"color")) ReadColor(c, s.color);
-                    if (auto* w = sn.Get(L"width")) ReadNumber(w, s.width);
-                    if (auto* r = sn.Get(L"rotation")) ReadNumber(r, s.rotation);
-                    if (auto* g = sn.Get(L"group")) ReadInt(g, s.group);
-                    layer.groupSeq = std::max(layer.groupSeq, s.group + 1);
-                    layer.shapes.push_back(std::move(s));
-                }
-            }
-            if (auto* texts = entry.second.Get(L"texts"); texts && texts->kind == JKind::Array) {
-                for (auto& tn : texts->items) {
-                    if (tn.kind != JKind::Object) continue;
-                    InkText t;
-                    if (auto* a = tn.Get(L"at")) ReadPoint(a, t.at);
-                    if (auto* v = tn.Get(L"text"); v && v->kind == JKind::String) t.text = v->str;
-                    if (auto* c = tn.Get(L"color")) ReadColor(c, t.color);
-                    if (auto* sz = tn.Get(L"size")) ReadNumber(sz, t.size);
-                    if (auto* r = tn.Get(L"rotation")) ReadNumber(r, t.rotation);
-                    if (auto* g = tn.Get(L"group")) ReadInt(g, t.group);
-                    if (auto* w = tn.Get(L"width")) ReadNumber(w, t.width);
-                    if (auto* f = tn.Get(L"font"); f && f->kind == JKind::String) t.font = f->str;
-                    if (auto* b = tn.Get(L"bold"); b && b->kind == JKind::Bool) t.bold = b->boolean;
-                    if (auto* i = tn.Get(L"italic"); i && i->kind == JKind::Bool) t.italic = i->boolean;
-                    if (auto* u = tn.Get(L"underline"); u && u->kind == JKind::Bool) t.underline = u->boolean;
-                    if (auto* a = tn.Get(L"align")) ReadInt(a, t.align);
-                    if (auto* bg = tn.Get(L"bgAlpha")) ReadNumber(bg, t.bgAlpha);
-                    if (auto* br = tn.Get(L"border"); br && br->kind == JKind::Bool) t.border = br->boolean;
-                    t.align = std::clamp(t.align, 0, 2);
-                    t.width = std::max(0.0f, t.width);
-                    t.bgAlpha = Clampf(t.bgAlpha, 0.0f, 0.6f);
-                    if (t.text.empty()) continue;
-                    layer.groupSeq = std::max(layer.groupSeq, t.group + 1);
-                    layer.texts.push_back(std::move(t));
-                }
-            }
-            inkLayers_[(int)key] = std::move(layer);
         }
     }
     if (auto* highlights = root.Get(L"pdfHighlights"); highlights && highlights->kind == JKind::Object) {
@@ -555,6 +624,99 @@ bool DocView::LoadNotes(std::wstring* error) {
     if (events_.statusChanged) events_.statusChanged();
     InvalidateAll();
     return true;
+}
+
+bool DocView::MigrateLegacyPagedInk() {
+    if (!hasPendingLegacyPagedInk_) return false;
+    if (!paged_ || !doc_ || !pagedState_.error.empty()) return false;
+    float viewW = PageWidth();
+    if (viewW < 320.0f) return false;
+    PagedGeometry g = ComputePagedGeometry(viewW);
+    if (!g.valid || g.pages.empty()) return false;
+    InkLayer layer = std::move(pendingLegacyPagedInk_);
+    pendingLegacyPagedInk_ = InkLayer{};
+    hasPendingLegacyPagedInk_ = false;
+    auto closestPage = [&](float x, float y) {
+        int best = -1;
+        float bestD = 1e18f;
+        for (int i = 0; i < (int)g.pages.size(); i++) {
+            const DRect& r = g.pages[(size_t)i].rect;
+            float dx = std::max({ r.x - x, 0.0f, x - (r.x + r.w) });
+            float dy = std::max({ r.y - y, 0.0f, y - (r.y + r.h) });
+            float d = dx * dx + dy * dy;
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        return best;
+    };
+    auto mapPoint = [&](int page, float x, float y, InkPoint& out) {
+        const DRect& r = g.pages[(size_t)page].rect;
+        float refH = PageInkRefHeight(page);
+        if (refH <= 0.001f) refH = kInkPageRefWidth;
+        out.x = Clampf((x - r.x) / std::max(1.0f, r.w) * kInkPageRefWidth,
+                       0.0f, kInkPageRefWidth);
+        out.y = Clampf((y - r.y) / std::max(1.0f, r.h) * refH,
+                       0.0f, refH);
+    };
+    auto pageSizeScale = [&](int page) {
+        const DRect& r = g.pages[(size_t)page].rect;
+        return kInkPageRefWidth / std::max(1.0f, r.w);
+    };
+    auto targetLayer = [&](int page) -> InkLayer& {
+        return inkLayers_[PagedInkKey(page)];
+    };
+    bool migrated = false;
+    for (auto& s : layer.strokes) {
+        if (s.points.empty()) continue;
+        float cx = 0, cy = 0;
+        for (auto& p : s.points) { cx += p.x; cy += p.y; }
+        cx /= (float)s.points.size();
+        cy /= (float)s.points.size();
+        int page = closestPage(cx, cy);
+        if (page < 0) continue;
+        InkStroke copy = s;
+        float scale = pageSizeScale(page);
+        copy.width *= scale;
+        copy.inkFitReady = false;
+        copy.inkFitSourceCount = 0;
+        copy.inkFitPoints.clear();
+        for (auto& p : copy.points) mapPoint(page, p.x, p.y, p);
+        auto& target = targetLayer(page);
+        target.groupSeq = std::max(target.groupSeq, copy.group + 1);
+        target.strokes.push_back(std::move(copy));
+        migrated = true;
+    }
+    for (auto& s : layer.shapes) {
+        int page = closestPage((s.a.x + s.b.x) * 0.5f, (s.a.y + s.b.y) * 0.5f);
+        if (page < 0) continue;
+        InkShape copy = s;
+        float scale = pageSizeScale(page);
+        copy.width *= scale;
+        mapPoint(page, copy.a.x, copy.a.y, copy.a);
+        mapPoint(page, copy.b.x, copy.b.y, copy.b);
+        auto& target = targetLayer(page);
+        target.groupSeq = std::max(target.groupSeq, copy.group + 1);
+        target.shapes.push_back(std::move(copy));
+        migrated = true;
+    }
+    for (auto& t : layer.texts) {
+        int page = closestPage(t.at.x, t.at.y);
+        if (page < 0) continue;
+        InkText copy = t;
+        float scale = pageSizeScale(page);
+        copy.size *= scale;
+        if (copy.width > 0.001f) copy.width *= scale;
+        mapPoint(page, copy.at.x, copy.at.y, copy.at);
+        auto& target = targetLayer(page);
+        target.groupSeq = std::max(target.groupSeq, copy.group + 1);
+        target.texts.push_back(std::move(copy));
+        migrated = true;
+    }
+    if (migrated) {
+        std::wstring saveError;
+        SaveNotes(&saveError);
+        if (events_.statusChanged) events_.statusChanged();
+    }
+    return migrated;
 }
 
 bool DocView::PageRect(int index, float& x, float& y, float& w, float& h) const {
@@ -664,7 +826,8 @@ void DocView::FinishPageHighlight(float sx0, float sy0, float sx1, float sy1) {
         InkStroke stroke;
         stroke.color = InkPalette().empty() ? HexColor(L"#FFD84D") : InkPalette()[(size_t)inkColor_];
         stroke.color.a = 1.0f;
-        stroke.width = std::max(12.0f, inkWidth_ * 4.0f);
+        float hlScale = paged_ ? std::max(0.05f, PageInkScale(pageHighlightPage_)) : 1.0f;
+        stroke.width = std::max(12.0f, inkWidth_ * 4.0f) / hlScale;
         stroke.highlighter = true;
         if (pageHighlightPath_.size() < 2)
             pageHighlightPath_ = { { sx0, sy0 }, { sx1, sy1 } };
@@ -707,18 +870,85 @@ void DocView::PaintPageHighlights(Canvas& c, int page, float x, float y, float w
     }
 }
 
+int DocView::PagedInkKey(int page) const {
+    return -(page + 1);
+}
+
+int DocView::ActiveInkPage() const {
+    if (!SupportsPagedReading()) return -1;
+    if (inkActivePage_ >= 0 && inkActivePage_ < paged_->PageCount()) return inkActivePage_;
+    int current = CurrentPageIndex();
+    return current >= 0 ? current : 0;
+}
+
+int DocView::PageAtScreen(float sx, float sy) const {
+    if (!SupportsPagedReading()) return -1;
+    for (int i = 0; i < paged_->PageCount(); i++) {
+        float px = 0, py = 0, pw = 0, ph = 0;
+        if (!PageRect(i, px, py, pw, ph)) continue;
+        if (sx >= px && sx <= px + pw && sy >= py && sy <= py + ph) return i;
+    }
+    return -1;
+}
+
+float DocView::PageInkRefHeight(int page) const {
+    if (page >= 0 && page < (int)pagedState_.pageSizes.size()) {
+        float pw = pagedState_.pageSizes[(size_t)page].first;
+        float ph = pagedState_.pageSizes[(size_t)page].second;
+        if (pw > 0.001f && ph > 0.001f) return kInkPageRefWidth * ph / pw;
+    }
+    return kInkPageRefWidth;
+}
+
+float DocView::PageInkScale(int page) const {
+    if (page < 0 || !paged_) return 1.0f;
+    float px = 0, py = 0, pw = 0, ph = 0;
+    if (!PageRect(page, px, py, pw, ph) || pw <= 0.001f) return 1.0f;
+    return pw / kInkPageRefWidth;
+}
+
+bool DocView::PagedInkToScreen(int page, float cx, float cy, float& sx, float& sy) const {
+    if (!SupportsPagedReading() || page < 0 || page >= paged_->PageCount()) return false;
+    float px = 0, py = 0, pw = 0, ph = 0;
+    if (!PageRect(page, px, py, pw, ph) || pw <= 0.001f || ph <= 0.001f) return false;
+    float refH = PageInkRefHeight(page);
+    sx = px + cx / kInkPageRefWidth * pw;
+    sy = py + cy / refH * ph;
+    return true;
+}
+
+bool DocView::PagedInkFromScreen(int page, float sx, float sy, float& cx, float& cy,
+                                 bool requireInside) const {
+    if (!SupportsPagedReading() || page < 0 || page >= paged_->PageCount()) return false;
+    float px = 0, py = 0, pw = 0, ph = 0;
+    if (!PageRect(page, px, py, pw, ph) || pw <= 0.001f || ph <= 0.001f) return false;
+    if (requireInside && (sx < px || sy < py || sx > px + pw || sy > py + ph)) return false;
+    float refH = PageInkRefHeight(page);
+    cx = (sx - px) / pw * kInkPageRefWidth;
+    cy = (sy - py) / ph * refH;
+    return true;
+}
+
 int DocView::InkKey() const {
     if (!doc_) return 0;
     if (sourceMode_) return 2;
     if (doc_->kind == DocKind::Json) return 3;
     if (doc_->kind == DocKind::Csv || doc_->kind == DocKind::Xlsx || doc_->kind == DocKind::Xls)
         return 100 + grid_.sheet;
-    if (paged_) return 4;
+    if (paged_) {
+        int page = ActiveInkPage();
+        return PagedInkKey(page >= 0 ? page : 0);
+    }
     if (doc_->kind == DocKind::Image) return 5;
     return 1;
 }
 
+DocView::InkLayer& DocView::InkForPage(int page) {
+    return inkLayers_[PagedInkKey(page)];
+}
+
 DocView::InkLayer& DocView::Ink() {
+    if (paged_) return InkForPage(ActiveInkPage() >= 0 ? ActiveInkPage() : 0);
     return inkLayers_[InkKey()];
 }
 
@@ -728,6 +958,7 @@ bool DocView::InkImageSpace() const {
 
 bool DocView::InkScreenToContent(float sx, float sy, float& cx, float& cy) const {
     if (!doc_) return false;
+    if (paged_) return PagedInkFromScreen(ActiveInkPage(), sx, sy, cx, cy, true);
     if (InkImageSpace()) {
         float x = 0, y = 0, w = 0, h = 0;
         if (!ImageDisplayRect(x, y, w, h)) return false;
@@ -743,6 +974,9 @@ bool DocView::InkScreenToContent(float sx, float sy, float& cx, float& cy) const
 }
 
 void DocView::InkContentToScreen(float cx, float cy, float& sx, float& sy) const {
+    if (paged_) {
+        if (PagedInkToScreen(ActiveInkPage(), cx, cy, sx, sy)) return;
+    }
     if (InkImageSpace()) {
         float x = 0, y = 0, w = 0, h = 0;
         if (ImageDisplayRect(x, y, w, h)) {
@@ -853,7 +1087,14 @@ void DocView::ApplySelectedColor(const Color& color) {
 void DocView::InkNormalizeSelection() {
     auto it = inkLayers_.find(InkKey());
     if (it == inkLayers_.end()) {
-        inkSelection_.clear();
+        std::vector<InkItemRef> highlights;
+        for (auto& ref : inkSelection_) {
+            if (ref.index < 0) continue;
+            if ((ref.kind == 3 && FindTextHighlight(ref.index)) ||
+                (ref.kind == 4 && FindPageHighlight(ref.index)))
+                highlights.push_back(ref);
+        }
+        inkSelection_ = std::move(highlights);
         return;
     }
     auto& layer = it->second;
@@ -932,43 +1173,67 @@ void DocView::InkSelectionBounds(float& x0, float& y0, float& x1, float& y1) con
         } else if (ref.kind == 3 || ref.kind == 4) {
             float hx0 = 0, hy0 = 0, hx1 = 0, hy1 = 0;
             if (HighlightBoundsScreen(ref.kind, ref.index, hx0, hy0, hx1, hy1)) {
-                include(hx0 + scrollX_, hy0 + scrollY_);
-                include(hx1 + scrollX_, hy1 + scrollY_);
+                if (paged_) {
+                    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0;
+                    int page = ActiveInkPage();
+                    if (PagedInkFromScreen(page, hx0, hy0, lx0, ly0, false) &&
+                        PagedInkFromScreen(page, hx1, hy1, lx1, ly1, false)) {
+                        include(lx0, ly0);
+                        include(lx1, ly1);
+                    }
+                } else {
+                    include(hx0 + scrollX_, hy0 + scrollY_);
+                    include(hx1 + scrollX_, hy1 + scrollY_);
+                }
             }
         }
     }
     if (x1 < x0) return;
     float pad = InkImageSpace() ? 0.006f : 8.0f;
+    if (paged_) pad = 8.0f / std::max(0.05f, PageInkScale(ActiveInkPage()));
     x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
 }
 
 bool DocView::InkHitItem(float sx, float sy, InkItemRef& ref) const {
-    auto it = inkLayers_.find(InkKey());
-    if (it == inkLayers_.end()) return false;
-    auto& layer = it->second;
+    int hitPage = paged_ ? PageAtScreen(sx, sy) : -1;
+    int layerKey = paged_ ? PagedInkKey(hitPage >= 0 ? hitPage : ActiveInkPage()) : InkKey();
+    auto it = inkLayers_.find(layerKey);
+    bool vectorHit = true;
+    if (paged_ && hitPage < 0) vectorHit = false;
+    if (it == inkLayers_.end()) vectorHit = false;
+    const InkLayer* layerPtr = it == inkLayers_.end() ? nullptr : &it->second;
+    auto toScreen = [&](float cx, float cy, float& ox, float& oy) {
+        if (paged_) {
+            if (hitPage >= 0 && PagedInkToScreen(hitPage, cx, cy, ox, oy)) return;
+        }
+        InkContentToScreen(cx, cy, ox, oy);
+    };
+    const float pageScale = (paged_ && hitPage >= 0) ? PageInkScale(hitPage) : 1.0f;
     auto rotateBack = [](float& x, float& y, float cx, float cy, float a) {
         float dx = x - cx, dy = y - cy;
         x = cx + dx * std::cos(-a) - dy * std::sin(-a);
         y = cy + dx * std::sin(-a) + dy * std::cos(-a);
     };
-    for (int i = (int)layer.texts.size() - 1; i >= 0; i--) {
-        auto& t = layer.texts[(size_t)i];
-        float tx = 0, ty = 0;
-        InkContentToScreen(t.at.x, t.at.y, tx, ty);
-        float px = sx, py = sy;
-        if (std::abs(t.rotation) > 0.0001f) rotateBack(px, py, tx, ty, t.rotation);
-        float w = 0, h = 0;
-        InkTextBoxSize(t, w, h);
-        if (px >= tx - 3 && px <= tx + w + 3 && py >= ty - 3 && py <= ty + h + 3) {
-            ref = { 2, i };
-            return true;
+    if (vectorHit && layerPtr) {
+        auto& layer = *layerPtr;
+        for (int i = (int)layer.texts.size() - 1; i >= 0; i--) {
+            auto& t = layer.texts[(size_t)i];
+            float tx = 0, ty = 0;
+            toScreen(t.at.x, t.at.y, tx, ty);
+            float px = sx, py = sy;
+            if (std::abs(t.rotation) > 0.0001f) rotateBack(px, py, tx, ty, t.rotation);
+            float w = 0, h = 0;
+            InkTextBoxSize(t, w, h, pageScale);
+            if (px >= tx - 3 && px <= tx + w + 3 && py >= ty - 3 && py <= ty + h + 3) {
+                ref = { 2, i };
+                return true;
+            }
         }
-    }
-    for (int i = (int)layer.shapes.size() - 1; i >= 0; i--) {
-        auto& s = layer.shapes[(size_t)i];
-        float ax = 0, ay = 0, bx = 0, by = 0;
-        InkContentToScreen(s.a.x, s.a.y, ax, ay);
-        InkContentToScreen(s.b.x, s.b.y, bx, by);
+        for (int i = (int)layer.shapes.size() - 1; i >= 0; i--) {
+            auto& s = layer.shapes[(size_t)i];
+            float ax = 0, ay = 0, bx = 0, by = 0;
+            toScreen(s.a.x, s.a.y, ax, ay);
+            toScreen(s.b.x, s.b.y, bx, by);
         float px = sx, py = sy;
         float cx = (ax + bx) / 2, cy = (ay + by) / 2;
         if (std::abs(s.rotation) > 0.0001f) rotateBack(px, py, cx, cy, s.rotation);
@@ -985,26 +1250,28 @@ bool DocView::InkHitItem(float sx, float sy, InkItemRef& ref) const {
             float nx = (px - cx) / std::max(1.0f, rx), ny = (py - cy) / std::max(1.0f, ry);
             hit = std::abs(nx * nx + ny * ny - 1.0f) < 0.18f;
         }
-        if (hit) { ref = { 1, i }; return true; }
-    }
-    for (int i = (int)layer.strokes.size() - 1; i >= 0; i--) {
-        auto& s = layer.strokes[(size_t)i];
-        if (s.points.empty()) continue;
-        float ax = 0, ay = 0;
-        InkContentToScreen(s.points[0].x, s.points[0].y, ax, ay);
-        if (s.points.size() == 1) {
-            float dx = sx - ax, dy = sy - ay;
-            if (dx * dx + dy * dy <= 64.0f) { ref = { 0, i }; return true; }
-            continue;
+            if (hit) { ref = { 1, i }; return true; }
         }
-        for (size_t k = 1; k < s.points.size(); k++) {
-            float bx = 0, by = 0;
-            InkContentToScreen(s.points[k].x, s.points[k].y, bx, by);
-            if (DistanceToSegment(sx, sy, ax, ay, bx, by) <= std::max(6.0f, s.width * 1.5f)) {
-                ref = { 0, i };
-                return true;
+        for (int i = (int)layer.strokes.size() - 1; i >= 0; i--) {
+            auto& s = layer.strokes[(size_t)i];
+            if (s.points.empty()) continue;
+            float ax = 0, ay = 0;
+            toScreen(s.points[0].x, s.points[0].y, ax, ay);
+            if (s.points.size() == 1) {
+                float dx = sx - ax, dy = sy - ay;
+                if (dx * dx + dy * dy <= 64.0f) { ref = { 0, i }; return true; }
+                continue;
             }
-            ax = bx; ay = by;
+            for (size_t k = 1; k < s.points.size(); k++) {
+                float bx = 0, by = 0;
+                toScreen(s.points[k].x, s.points[k].y, bx, by);
+                if (DistanceToSegment(sx, sy, ax, ay, bx, by) <=
+                    std::max(6.0f, s.width * pageScale * 1.5f)) {
+                    ref = { 0, i };
+                    return true;
+                }
+                ax = bx; ay = by;
+            }
         }
     }
     // Highlights are selectable as first-class objects after vector items.
@@ -1123,12 +1390,13 @@ void DocView::InkSelectLasso(bool add) {
         }
         if (all) include(1, i);
     }
+    const float lassoScale = paged_ ? PageInkScale(ActiveInkPage()) : 1.0f;
     for (int i = 0; i < (int)layer.texts.size(); i++) {
         auto& t = layer.texts[(size_t)i];
         float sx = 0, sy = 0;
         InkContentToScreen(t.at.x, t.at.y, sx, sy);
         float w = 0, h = 0;
-        InkTextBoxSize(t, w, h);
+        InkTextBoxSize(t, w, h, lassoScale);
         bool all = true;
         for (int k = 0; k < 4 && all; k++) {
             float px = sx + ((k == 0 || k == 3) ? 0 : w);
@@ -1268,6 +1536,10 @@ void DocView::InkApplySelectionTransform(int mode, float dx, float dy, float sca
     // coordinates, so adding a screen-space drag delta directly to content
     // coordinates would throw them off the image (or make them disappear).
     auto toContent = [&](float sx, float sy, InkPoint& p) {
+        if (paged_) {
+            PagedInkFromScreen(ActiveInkPage(), sx, sy, p.x, p.y, false);
+            return;
+        }
         if (InkImageSpace()) {
             float x = 0, y = 0, w = 0, h = 0;
             if (ImageDisplayRect(x, y, w, h) && w > 0 && h > 0) {
@@ -1329,19 +1601,29 @@ void DocView::InkApplySelectionTransform(int mode, float dx, float dy, float sca
 
 void DocView::InkPaintSelection(Canvas& c) {
     if (inkTool_ != INK_TOOL_SELECT || inkSelection_.empty()) return;
+    auto& p = c.palette();
+    if (!SelectionHasVector()) {
+        float hx0 = 1e9f, hy0 = 1e9f, hx1 = -1e9f, hy1 = -1e9f;
+        for (auto& ref : inkSelection_) {
+            if (ref.kind != 3 && ref.kind != 4) continue;
+            float ax = 0, ay = 0, bx = 0, by = 0;
+            if (HighlightBoundsScreen(ref.kind, ref.index, ax, ay, bx, by)) {
+                hx0 = std::min(hx0, ax); hy0 = std::min(hy0, ay);
+                hx1 = std::max(hx1, bx); hy1 = std::max(hy1, by);
+            }
+        }
+        if (hx1 <= hx0 || hy1 <= hy0) return;
+        Color outline = p.accent;
+        outline.a = 0.72f;
+        c.StrokeRect(hx0 - 2, hy0 - 2, hx1 - hx0 + 4, hy1 - hy0 + 4, outline, 1.25f);
+        return;
+    }
     float x0, y0, x1, y1;
     InkSelectionBounds(x0, y0, x1, y1);
     if (x1 <= x0 || y1 <= y0) return;
     float sx0, sy0, sx1, sy1;
     InkContentToScreen(x0, y0, sx0, sy0);
     InkContentToScreen(x1, y1, sx1, sy1);
-    auto& p = c.palette();
-    if (!SelectionHasVector()) {
-        Color outline = p.accent;
-        outline.a = 0.72f;
-        c.StrokeRect(sx0 - 2, sy0 - 2, sx1 - sx0 + 4, sy1 - sy0 + 4, outline, 1.25f);
-        return;
-    }
     c.StrokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0, p.accent, 1.5f);
     float hs = 5;
     float xs[4] = { sx0, sx1, sx0, sx1 };
@@ -1384,7 +1666,10 @@ void DocView::PasteInkSelection() {
     inkPasteSerial_++;
     float offsetPx = 24.0f * (float)inkPasteSerial_;
     float ox = offsetPx, oy = offsetPx;
-    if (InkImageSpace()) {
+    if (paged_) {
+        float localOffset = offsetPx / std::max(0.05f, PageInkScale(ActiveInkPage()));
+        ox = oy = localOffset;
+    } else if (InkImageSpace()) {
         float ix = 0, iy = 0, iw = 0, ih = 0;
         if (ImageDisplayRect(ix, iy, iw, ih) && iw > 0 && ih > 0) {
             ox = offsetPx / iw;
@@ -1779,6 +2064,7 @@ void DocView::InkScaleForZoom(float factor) {
     };
     for (auto& entry : inkLayers_) {
         if (entry.first == 5) continue; // image annotations are normalized
+        if (entry.first < 0) continue; // paged annotations use page-normalized space
         scaleStrokes(entry.second.strokes);
         scaleShapes(entry.second.shapes);
         scaleTexts(entry.second.texts);
@@ -1790,7 +2076,7 @@ void DocView::InkScaleForZoom(float factor) {
         for (auto& snapshot : entry.second.undo) scaleSnapshot(snapshot);
         for (auto& snapshot : entry.second.redo) scaleSnapshot(snapshot);
     }
-    if (!InkImageSpace()) {
+    if (!InkImageSpace() && !paged_) {
         for (auto& p : inkCurrent_.points) scalePoint(p);
         scalePoint(inkCurrentShape_.a);
         scalePoint(inkCurrentShape_.b);
@@ -1810,10 +2096,16 @@ void DocView::SelectInkColor(int index) {
     InvalidateAll();
 }
 
-void DocView::InkDrawStroke(Canvas& c, InkStroke& stroke) {
+void DocView::InkDrawStroke(Canvas& c, InkStroke& stroke, int page) {
     if (stroke.points.empty()) return;
+    const bool pagedPage = page >= 0 && paged_;
+    const float pageScale = pagedPage ? PageInkScale(page) : 1.0f;
+    auto toScreen = [&](float cx, float cy, float& sx, float& sy) {
+        if (pagedPage && PagedInkToScreen(page, cx, cy, sx, sy)) return;
+        InkContentToScreen(cx, cy, sx, sy);
+    };
     Color color = stroke.color;
-    float width = std::max(1.0f, stroke.width);
+    float width = std::max(1.0f, stroke.width) * pageScale;
     if (stroke.highlighter) {
         color.a = std::clamp(0.38f * stroke.color.a, 0.0f, 1.0f);
         width = std::max(8.0f, width);
@@ -1824,7 +2116,7 @@ void DocView::InkDrawStroke(Canvas& c, InkStroke& stroke) {
     points.reserve(stroke.points.size());
     for (auto& point : stroke.points) {
         float x = 0, y = 0;
-        InkContentToScreen(point.x, point.y, x, y);
+        toScreen(point.x, point.y, x, y);
         points.push_back(D2D1::Point2F(x, y));
     }
     if (points.size() == 1) {
@@ -1857,7 +2149,7 @@ void DocView::InkDrawStroke(Canvas& c, InkStroke& stroke) {
         control.reserve(stroke.inkFitPoints.size());
         for (auto& point : stroke.inkFitPoints) {
             float x = 0, y = 0;
-            InkContentToScreen(point.x, point.y, x, y);
+            toScreen(point.x, point.y, x, y);
             control.push_back(D2D1::Point2F(x, y));
         }
         c.DrawStrokeCurve(control.data(), control.size(), color, width);
@@ -1900,10 +2192,11 @@ float DocView::InkTextWidth(const std::wstring& text, float size) const {
     return std::max(size, w);
 }
 
-void DocView::InkTextBoxSize(const InkText& text, float& w, float& h) const {
-    float fs = std::max(8.0f, text.size);
+void DocView::InkTextBoxSize(const InkText& text, float& w, float& h, float scale) const {
+    if (scale <= 0.001f) scale = 1.0f;
+    float fs = std::max(8.0f, text.size) * scale;
     float lineH = fs * 1.38f;
-    float wrapW = text.width > 1.0f ? text.width : 0.0f;
+    float wrapW = text.width > 1.0f ? text.width * scale : 0.0f;
     auto charW = [fs](wchar_t ch) {
         return (ch > 0x7F ? 1.0f : 0.56f) * fs;
     };
@@ -1919,7 +2212,7 @@ void DocView::InkTextBoxSize(const InkText& text, float& w, float& h) const {
             continue;
         }
         float cw = charW(ch);
-        float limit = wrapW > 0.0f ? wrapW : 480.0f;
+        float limit = wrapW > 0.0f ? wrapW : 480.0f * scale;
         if (cur > 0.0f && cur + cw > limit) {
             maxLine = std::max(maxLine, cur);
             cur = 0.0f;
@@ -1928,19 +2221,22 @@ void DocView::InkTextBoxSize(const InkText& text, float& w, float& h) const {
         cur += cw;
     }
     maxLine = std::max(maxLine, cur);
-    w = wrapW > 0.0f ? wrapW : std::clamp(maxLine + fs * 0.5f, fs * 2.0f, 480.0f);
+    w = wrapW > 0.0f ? wrapW : std::clamp(maxLine + fs * 0.5f, fs * 2.0f, 480.0f * scale);
     h = std::max(lineH, lines * lineH + fs * 0.25f);
 }
 
-void DocView::InkDrawTextItem(Canvas& c, const InkText& text) {
+void DocView::InkDrawTextItem(Canvas& c, const InkText& text, int page) {
     if (text.text.empty()) return;
+    const bool pagedPage = page >= 0 && paged_;
+    const float pageScale = pagedPage ? PageInkScale(page) : 1.0f;
     float sx = 0, sy = 0;
-    InkContentToScreen(text.at.x, text.at.y, sx, sy);
+    if (!(pagedPage && PagedInkToScreen(page, text.at.x, text.at.y, sx, sy)))
+        InkContentToScreen(text.at.x, text.at.y, sx, sy);
     Color color = text.color;
     color.a = std::clamp(text.color.a, 0.0f, 1.0f);
-    float fs = std::max(8.0f, text.size);
+    float fs = std::max(8.0f, text.size) * pageScale;
     float w = 0, h = 0;
-    InkTextBoxSize(text, w, h);
+    InkTextBoxSize(text, w, h, pageScale);
     bool rotated = std::abs(text.rotation) > 0.0001f;
     if (rotated)
         c.target()->SetTransform(D2D1::Matrix3x2F::Rotation(
@@ -1960,13 +2256,17 @@ void DocView::InkDrawTextItem(Canvas& c, const InkText& text) {
     if (rotated) c.ResetTransform();
 }
 
-void DocView::InkDrawShape(Canvas& c, const InkShape& shape) {
+void DocView::InkDrawShape(Canvas& c, const InkShape& shape, int page) {
+    const bool pagedPage = page >= 0 && paged_;
+    const float pageScale = pagedPage ? PageInkScale(page) : 1.0f;
     float ax = 0, ay = 0, bx = 0, by = 0;
-    InkContentToScreen(shape.a.x, shape.a.y, ax, ay);
-    InkContentToScreen(shape.b.x, shape.b.y, bx, by);
+    if (!(pagedPage && PagedInkToScreen(page, shape.a.x, shape.a.y, ax, ay)))
+        InkContentToScreen(shape.a.x, shape.a.y, ax, ay);
+    if (!(pagedPage && PagedInkToScreen(page, shape.b.x, shape.b.y, bx, by)))
+        InkContentToScreen(shape.b.x, shape.b.y, bx, by);
     Color color = shape.color;
     color.a = std::clamp(shape.color.a, 0.0f, 1.0f);
-    float width = std::max(1.0f, shape.width);
+    float width = std::max(1.0f, shape.width) * pageScale;
     bool rotated = std::abs(shape.rotation) > 0.0001f;
     if (rotated)
         c.target()->SetTransform(D2D1::Matrix3x2F::Rotation(
@@ -1992,11 +2292,69 @@ void DocView::InkDrawShape(Canvas& c, const InkShape& shape) {
 void DocView::PaintInk(Canvas& c, bool exportOnly) {
     if (!exportOnly && !CanAnnotate()) return;
     if (!AnnotationsVisible()) return;
+    c.PushClip(0, 0, c.widthDip(), c.heightDip());
+    if (paged_) {
+        bool any = !inkSelection_.empty() || inkLassoing_ || inkDrawing_ || inkShapeDrawing_;
+        for (auto& entry : inkLayers_) {
+            if (entry.first >= 0) continue;
+            auto& layer = entry.second;
+            if (!layer.strokes.empty() || !layer.shapes.empty() || !layer.texts.empty()) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            c.PopClip();
+            return;
+        }
+        for (auto& entry : inkLayers_) {
+            if (entry.first >= 0) continue;
+            int page = -entry.first - 1;
+            if (!paged_ || page < 0 || page >= paged_->PageCount()) continue;
+            float px = 0, py = 0, pw = 0, ph = 0;
+            if (!PageRect(page, px, py, pw, ph) || pw <= 0.001f || ph <= 0.001f) continue;
+            if (px + pw < 0 || py + ph < 0 || px > c.widthDip() || py > c.heightDip()) continue;
+            auto& layer = entry.second;
+            if (layer.strokes.empty() && layer.shapes.empty() && layer.texts.empty()) continue;
+            c.PushClip(px, py, pw, ph);
+            for (auto& stroke : layer.strokes) InkDrawStroke(c, stroke, page);
+            for (auto& shape : layer.shapes) InkDrawShape(c, shape, page);
+            for (auto& text : layer.texts) InkDrawTextItem(c, text, page);
+            c.PopClip();
+        }
+        int activePage = ActiveInkPage();
+        float px = 0, py = 0, pw = 0, ph = 0;
+        bool havePage = activePage >= 0 && PageRect(activePage, px, py, pw, ph);
+        if (havePage && (inkDrawing_ || inkShapeDrawing_)) {
+            c.PushClip(px, py, pw, ph);
+            if (inkDrawing_) {
+                if (inkTool_ == INK_TOOL_PEN && ShiftHeld() && inkCurrent_.points.size() > 2) {
+                    InkStroke line;
+                    line.color = inkCurrent_.color;
+                    line.width = inkCurrent_.width;
+                    line.highlighter = inkCurrent_.highlighter;
+                    line.points.push_back(inkCurrent_.points.front());
+                    line.points.push_back(inkCurrent_.points.back());
+                    InkDrawStroke(c, line, activePage);
+                } else {
+                    InkDrawStroke(c, inkCurrent_, activePage);
+                }
+            }
+            if (inkShapeDrawing_) InkDrawShape(c, inkCurrentShape_, activePage);
+            c.PopClip();
+        }
+        if (!exportOnly && inkMode_ && inkTool_ == INK_TOOL_SELECT) InkPaintSelection(c);
+        if (!exportOnly && inkLassoing_) InkPaintLasso(c);
+        c.PopClip();
+        return;
+    }
     auto& layer = Ink();
     if (layer.strokes.empty() && layer.shapes.empty() && layer.texts.empty() &&
         inkCurrent_.points.empty() && !inkShapeDrawing_ && inkSelection_.empty() &&
-        !inkLassoing_) return;
-    c.PushClip(0, 0, c.widthDip(), c.heightDip());
+        !inkLassoing_) {
+        c.PopClip();
+        return;
+    }
     bool imageClip = false;
     if (InkImageSpace()) {
         float x = 0, y = 0, w = 0, h = 0;
@@ -2785,6 +3143,7 @@ void DocView::InkBegin(float x, float y) {
     if (!CanAnnotate()) return;
     CancelInkAutoShape();
     if (inkEdit_) InkCommitText();
+    const float beginScale = paged_ ? std::max(0.05f, PageInkScale(ActiveInkPage())) : 1.0f;
     if (inkTool_ == INK_TOOL_ERASER) {
         inkErasing_ = true;
         inkErasePushed_ = false;
@@ -2809,7 +3168,7 @@ void DocView::InkBegin(float x, float y) {
         inkCurrent_ = InkStroke{};
         inkCurrent_.color = InkPalette()[(size_t)inkColor_];
         inkCurrent_.color.a = 1.0f;
-        inkCurrent_.width = std::max(12.0f, inkWidth_ * 4.0f);
+        inkCurrent_.width = std::max(12.0f, inkWidth_ * 4.0f) / beginScale;
         inkCurrent_.highlighter = true;
         inkCurrent_.points.push_back({ cx, cy });
         inkDrawing_ = true;
@@ -2823,7 +3182,7 @@ void DocView::InkBegin(float x, float y) {
         inkCurrent_ = InkStroke{};
         inkCurveFitted_ = false;
         inkCurrent_.color = InkPalette()[(size_t)inkColor_];
-        inkCurrent_.width = inkWidth_;
+        inkCurrent_.width = inkWidth_ / beginScale;
         inkCurrent_.points.push_back({ cx, cy });
         inkDrawing_ = true;
         inkFreehandActive_ = true;
@@ -2839,7 +3198,7 @@ void DocView::InkBegin(float x, float y) {
     inkCurrentShape_.a = { cx, cy };
     inkCurrentShape_.b = { cx, cy };
     inkCurrentShape_.color = InkPalette()[(size_t)inkColor_];
-    inkCurrentShape_.width = inkWidth_;
+    inkCurrentShape_.width = inkWidth_ / beginScale;
     inkShapeDrawing_ = true;
     SetCapture(hwnd_);
     InvalidateAll();
@@ -2951,12 +3310,13 @@ void DocView::InkEraseAt(float x, float y) {
         if (touched) hit(1, i, s.group);
     }
 
+    const float eraseScale = paged_ ? std::max(0.05f, PageInkScale(ActiveInkPage())) : 1.0f;
     for (int i = 0; i < (int)layer.texts.size(); i++) {
         auto& t = layer.texts[(size_t)i];
         float sx = 0, sy = 0;
         InkContentToScreen(t.at.x, t.at.y, sx, sy);
         float w = 0, h = 0;
-        InkTextBoxSize(t, w, h);
+        InkTextBoxSize(t, w, h, eraseScale);
         if (x >= sx - radius && x <= sx + w + radius &&
             y >= sy - radius && y <= sy + h + radius) hit(2, i, t.group);
     }
@@ -3068,6 +3428,8 @@ void DocView::InkOpenTextEditor(float x, float y, int editIndex) {
 bool DocView::InkOpenTextEditorAt(int index, float sx, float sy) {
     if (!CanAnnotate()) return false;
     if (inkEdit_) InkCommitText();
+    inkEditPage_ = ActiveInkPage();
+    const float editScale = paged_ ? std::max(0.05f, PageInkScale(inkEditPage_)) : 1.0f;
     auto& layer = Ink();
     bool existing = index >= 0 && index < (int)layer.texts.size();
     if (existing) {
@@ -3083,10 +3445,11 @@ bool DocView::InkOpenTextEditorAt(int index, float sx, float sy) {
         inkEditIndex_ = -1;
         inkEditTemplate_ = InkText{};
         inkEditTemplate_.at = { cx, cy };
-        inkEditTemplate_.size = Clampf(14.0f + inkWidth_ * 2.0f, 16.0f, 34.0f);
+        float desiredSize = Clampf(14.0f + inkWidth_ * 2.0f, 16.0f, 34.0f);
+        inkEditTemplate_.size = desiredSize / editScale;
         inkEditTemplate_.color = InkPalette()[(size_t)inkColor_];
         inkEditTemplate_.color.a = 1.0f;
-        inkEditTemplate_.width = 300.0f;
+        inkEditTemplate_.width = paged_ ? 300.0f / editScale : 300.0f;
         inkTextAnchor_ = { cx, cy };
         inkTextSize_ = inkEditTemplate_.size;
     }
@@ -3096,8 +3459,8 @@ bool DocView::InkOpenTextEditorAt(int index, float sx, float sy) {
     float sc = dpi / 96.0f;
     RECT rc{};
     GetClientRect(hwnd_, &rc);
-    float editWDip = inkEditTemplate_.width > 1.0f ? inkEditTemplate_.width : 320.0f;
-    editWDip = Clampf(editWDip + 16.0f, 280.0f, 520.0f);
+    float editWDip = inkEditTemplate_.width > 1.0f ? inkEditTemplate_.width * editScale : 320.0f;
+    editWDip = Clampf(editWDip + 16.0f, 240.0f, 640.0f);
     float editHDip = 150.0f;
     int w = (int)std::lround(editWDip * sc);
     int h = (int)std::lround(editHDip * sc);
@@ -3114,7 +3477,7 @@ bool DocView::InkOpenTextEditorAt(int index, float sx, float sy) {
     if (!inkEdit_) return false;
 
     std::wstring family = inkEditTemplate_.font.empty() ? L"Microsoft YaHei UI" : inkEditTemplate_.font;
-    inkEditFont_ = CreateFontW(-MulDiv((int)std::lround(inkTextSize_), (int)dpi, 96), 0, 0, 0,
+    inkEditFont_ = CreateFontW(-MulDiv((int)std::lround(inkTextSize_ * editScale), (int)dpi, 96), 0, 0, 0,
                                inkEditTemplate_.bold ? FW_BOLD : FW_NORMAL,
                                (BYTE)(inkEditTemplate_.italic ? TRUE : FALSE),
                                (BYTE)(inkEditTemplate_.underline ? TRUE : FALSE), FALSE,
@@ -3153,8 +3516,10 @@ void DocView::InkCommitText() {
     }
     text = std::move(normalized);
     int editIndex = inkEditIndex_;
+    int editPage = inkEditPage_;
     InkText item = inkEditTemplate_;
     InkCloseTextEditor();
+    if (paged_ && editPage >= 0 && editPage < paged_->PageCount()) inkActivePage_ = editPage;
     auto& layer = Ink();
     if (editIndex >= 0 && editIndex < (int)layer.texts.size()) {
         InkPushUndo();
@@ -3186,14 +3551,15 @@ void DocView::InkApplyTextStyle(int action) {
     if (texts.empty()) return;
     InkText* first = texts[0];
     InkPushUndo();
+    float sizeStep = paged_ ? 2.0f / std::max(0.05f, PageInkScale(ActiveInkPage())) : 2.0f;
     static const std::vector<std::wstring> fonts = {
         L"", L"Segoe UI", L"SimSun", L"KaiTi", L"Consolas"
     };
     for (InkText* t : texts) {
         if (action == INK_TEXT_SMALLER) {
-            t->size = std::max(10.0f, t->size - 2.0f);
+            t->size = std::max(10.0f, t->size - sizeStep);
         } else if (action == INK_TEXT_BIGGER) {
-            t->size = std::min(96.0f, t->size + 2.0f);
+            t->size = std::min(96.0f, t->size + sizeStep);
         } else if (action == INK_TEXT_BOLD) {
             t->bold = !first->bold;
         } else if (action == INK_TEXT_ITALIC) {
@@ -3234,6 +3600,7 @@ void DocView::InkCloseTextEditor() {
         inkEditFont_ = nullptr;
     }
     inkEditIndex_ = -1;
+    inkEditPage_ = -1;
     if (hwnd_ && GetFocus() != hwnd_) SetFocus(hwnd_);
 }
 
@@ -3256,6 +3623,10 @@ void DocView::SetInkMode(bool on) {
         if (GetCapture() == hwnd_) ReleaseCapture();
     }
     inkMode_ = on;
+    if (on) {
+        inkActivePage_ = paged_ ? CurrentPageIndex() : -1;
+        inkSelectionPage_ = -1;
+    }
     inkMoreOpen_ = false;
     inkMorePanel_ = DRect{};
     inkSelectionBarRect_ = DRect{};

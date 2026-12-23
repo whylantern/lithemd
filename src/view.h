@@ -387,6 +387,8 @@ private:
     InkStroke inkCurrent_;
     InkShape inkCurrentShape_;
     std::map<int, InkLayer> inkLayers_;
+    bool hasPendingLegacyPagedInk_ = false;
+    InkLayer pendingLegacyPagedInk_;
     std::vector<InkButton> inkButtons_;
     std::vector<Color> inkColors_;
     DRect inkBarRect_;
@@ -409,6 +411,9 @@ private:
     int inkLastClickIndex_ = -1;
     int nextHighlightId_ = 1;
     std::vector<InkItemRef> inkSelection_;
+    int inkActivePage_ = -1;
+    int inkSelectionPage_ = -1;
+    int inkEditPage_ = -1;
     bool inkLassoing_ = false;
     bool inkLassoMoved_ = false;
     bool inkLassoAdd_ = false;
@@ -596,7 +601,15 @@ private:
 
     bool ImageDisplayRect(float& x, float& y, float& w, float& h) const;
     int InkKey() const;
+    int ActiveInkPage() const;
+    int PageAtScreen(float sx, float sy) const;
+    int PagedInkKey(int page) const;
+    float PageInkRefHeight(int page) const;
+    float PageInkScale(int page) const;
+    bool PagedInkToScreen(int page, float cx, float cy, float& sx, float& sy) const;
+    bool PagedInkFromScreen(int page, float sx, float sy, float& cx, float& cy, bool requireInside) const;
     InkLayer& Ink();
+    InkLayer& InkForPage(int page);
     bool InkImageSpace() const;
     bool InkScreenToContent(float sx, float sy, float& cx, float& cy) const;
     void InkContentToScreen(float cx, float cy, float& sx, float& sy) const;
@@ -633,11 +646,11 @@ private:
     void RecognizeInkShape();
     void FinalizeInkSegment();
     void InkScaleForZoom(float factor);
-    void InkDrawStroke(class Canvas& c, InkStroke& stroke);
-    void InkDrawShape(class Canvas& c, const InkShape& shape);
-    void InkDrawTextItem(class Canvas& c, const InkText& text);
+    void InkDrawStroke(class Canvas& c, InkStroke& stroke, int page = -1);
+    void InkDrawShape(class Canvas& c, const InkShape& shape, int page = -1);
+    void InkDrawTextItem(class Canvas& c, const InkText& text, int page = -1);
     float InkTextWidth(const std::wstring& text, float size) const;
-    void InkTextBoxSize(const InkText& text, float& w, float& h) const;
+    void InkTextBoxSize(const InkText& text, float& w, float& h, float scale = 1.0f) const;
     void InkApplyTextStyle(int action);
     TextHighlight* FindTextHighlight(int id, int* index = nullptr);
     PageHighlight* FindPageHighlight(int id, int* page = nullptr, int* index = nullptr);
@@ -666,6 +679,7 @@ private:
     void PaintReadSelection(class Canvas& c);
     bool InkOpenTextEditorAt(int index, float sx = -1.0f, float sy = -1.0f);
     const std::vector<Color>& InkPalette() const { return inkColors_; }
+    bool MigrateLegacyPagedInk();
     void PaintInk(class Canvas& c, bool exportOnly = false);
     void PaintContent(class Canvas& c, bool exportOnly = false);
     void PaintBackground(class Canvas& c);

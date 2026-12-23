@@ -311,7 +311,7 @@ void DocView::SetZoom(double zoom) {
     // Ctrl+0 should behave like switching back to a fixed percentage.
     pageFitWidth_ = false;
     twoPageAutoFit_ = false;
-    if (oldZoom > 0.001f && std::abs(zoom_ - oldZoom) > 0.0005f)
+    if (!paged_ && oldZoom > 0.001f && std::abs(zoom_ - oldZoom) > 0.0005f)
         InkScaleForZoom(zoom_ / oldZoom);
     layoutDirty_ = true;
     source_.wrapWidth = -1.0f;
@@ -421,6 +421,11 @@ void DocView::ClearDocument() {
     commentIcons_.clear();
     ReadSelClear();
     inkLayers_.clear();
+    hasPendingLegacyPagedInk_ = false;
+    pendingLegacyPagedInk_ = InkLayer{};
+    inkActivePage_ = -1;
+    inkSelectionPage_ = -1;
+    inkEditPage_ = -1;
     inkCurrent_ = InkStroke{};
     inkCurrentShape_ = InkShape{};
     inkDrawing_ = inkErasing_ = inkShapeDrawing_ = inkFreehandActive_ = false;
@@ -508,6 +513,11 @@ void DocView::SetDocument(std::unique_ptr<Document> doc, bool preserveScroll, bo
     ClearCopyFeedback();
     if (inkEdit_) InkCancelText();
     inkLayers_.clear();
+    hasPendingLegacyPagedInk_ = false;
+    pendingLegacyPagedInk_ = InkLayer{};
+    inkActivePage_ = -1;
+    inkSelectionPage_ = -1;
+    inkEditPage_ = -1;
     inkCurrent_ = InkStroke{};
     inkCurrentShape_ = InkShape{};
     inkDrawing_ = inkErasing_ = inkShapeDrawing_ = inkFreehandActive_ = false;
@@ -605,6 +615,11 @@ void DocView::SetError(const std::wstring& message, const std::wstring& path, co
     scrollX_ = scrollY_ = 0;
     if (inkEdit_) InkCancelText();
     inkLayers_.clear();
+    hasPendingLegacyPagedInk_ = false;
+    pendingLegacyPagedInk_ = InkLayer{};
+    inkActivePage_ = -1;
+    inkSelectionPage_ = -1;
+    inkEditPage_ = -1;
     inkCurrent_ = InkStroke{};
     inkCurrentShape_ = InkShape{};
     inkDrawing_ = inkErasing_ = inkShapeDrawing_ = inkFreehandActive_ = false;
@@ -1586,6 +1601,7 @@ void DocView::Paint() {
     if (!canvas_) canvas_ = std::make_unique<Canvas>();
     Canvas& c = *canvas_;
     if (!c.Begin(hwnd_, Palette::Get(theme_))) return;
+    MigrateLegacyPagedInk();
     PaintBackground(c);
     PaintContent(c);
     if (!exporting_ && findVisible_) PaintFindBar(c);
@@ -3691,6 +3707,16 @@ void DocView::OnMouseDown(int px, int py, bool ctrl) {
                 InvalidateAll();
                 return;
             }
+            if (paged_) {
+                int clickedPage = PageAtScreen(x, y);
+                if (clickedPage >= 0) {
+                    if (clickedPage != inkActivePage_) inkSelection_.clear();
+                    inkActivePage_ = clickedPage;
+                    inkSelectionPage_ = clickedPage;
+                } else if (inkSelection_.empty()) {
+                    inkActivePage_ = CurrentPageIndex();
+                }
+            }
             if (inkTool_ == INK_TOOL_SELECT) {
                 InkItemRef dblRef;
                 bool hitText = InkHitItem(x, y, dblRef) && dblRef.kind == 2;
@@ -3763,6 +3789,8 @@ void DocView::OnMouseDown(int px, int py, bool ctrl) {
                     if (x >= px && x <= px + pw && y >= py && y <= py + ph) {
                         pageHighlightPage_ = i;
                         pageHighlightPageRect_ = { px, py, pw, ph };
+                        inkActivePage_ = i;
+                        inkSelectionPage_ = i;
                         break;
                     }
                 }
@@ -4389,6 +4417,11 @@ void DocView::OnKeyDown(WPARAM key) {
     if (inkMode_ && ctrl && (key == 'A' || key == 'D')) {
         if (key == 'A') {
             inkSelection_.clear();
+            if (paged_) {
+                int currentPage = CurrentPageIndex();
+                inkActivePage_ = currentPage >= 0 ? currentPage : ActiveInkPage();
+                inkSelectionPage_ = inkActivePage_;
+            }
             auto& layer = Ink();
             for (int i = 0; i < (int)layer.strokes.size(); i++) inkSelection_.push_back({ 0, i });
             for (int i = 0; i < (int)layer.shapes.size(); i++) inkSelection_.push_back({ 1, i });
