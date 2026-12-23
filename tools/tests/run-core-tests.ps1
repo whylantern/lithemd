@@ -15,6 +15,7 @@ $exe = Join-Path $build 'test_core.exe'
     (Join-Path $root 'src\core\text_codec.cpp') `
     (Join-Path $root 'src\core\edit_session.cpp') `
     (Join-Path $root 'src\core\tutorial_model.cpp') `
+    (Join-Path $root 'src\core\text_search.cpp') `
     (Join-Path $root 'src\json.cpp') `
     -o $exe
 if ($LASTEXITCODE -ne 0) { throw 'core test build failed' }

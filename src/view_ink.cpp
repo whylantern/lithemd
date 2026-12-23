@@ -240,7 +240,7 @@ void DocView::ClearAnnotations() {
     hoverCommentId_ = 0;
     commentIcons_.clear();
     inkLayers_.clear();
-    pdfHighlights_.clear();
+    pageHighlights_.clear();
     textHighlights_.clear();
     textHighlightPending_.clear();
     textHighlighting_ = false;
@@ -254,7 +254,7 @@ void DocView::ClearAnnotations() {
     inkSelection_.clear();
     inkLassoing_ = false;
     inkLasso_.clear();
-    pdfHighlighting_ = false;
+    pageHighlighting_ = false;
     inkDrawing_ = false;
     inkFreehandActive_ = false;
     notesDirty_ = false;
@@ -339,7 +339,7 @@ bool DocView::SaveNotes(std::wstring* error) {
     root.members.emplace_back(L"layers", std::move(layers));
 
     JNode highlights = NoteObject();
-    for (auto& entry : pdfHighlights_) {
+    for (auto& entry : pageHighlights_) {
         if (entry.second.empty()) continue;
         JNode page = NoteArray();
         for (auto& h : entry.second) {
@@ -434,7 +434,7 @@ bool DocView::LoadNotes(std::wstring* error) {
     }
 
     inkLayers_.clear();
-    pdfHighlights_.clear();
+    pageHighlights_.clear();
     textHighlights_.clear();
     inkSelection_.clear();
     nextHighlightId_ = 1;
@@ -513,10 +513,10 @@ bool DocView::LoadNotes(std::wstring* error) {
             wchar_t* end = nullptr;
             long page = wcstol(entry.first.c_str(), &end, 10);
             if (!end || end == entry.first.c_str() || entry.second.kind != JKind::Array) continue;
-            std::vector<PdfHighlight> list;
+            std::vector<PageHighlight> list;
             for (auto& hn : entry.second.items) {
                 if (hn.kind != JKind::Object) continue;
-                PdfHighlight h;
+                PageHighlight h;
                 if (auto* color = hn.Get(L"color")) ReadColor(color, h.color);
                 if (auto* id = hn.Get(L"id")) ReadInt(id, h.id);
                 if (auto* q = hn.Get(L"quote"); q && q->kind == JKind::String) h.quote = q->str;
@@ -531,7 +531,7 @@ bool DocView::LoadNotes(std::wstring* error) {
                 }
                 if (!h.rects.empty()) list.push_back(std::move(h));
             }
-            if (!list.empty()) pdfHighlights_[(int)page] = std::move(list);
+            if (!list.empty()) pageHighlights_[(int)page] = std::move(list);
         }
     }
     if (auto* textHl = root.Get(L"textHighlights"); textHl && textHl->kind == JKind::Array) {
@@ -557,45 +557,33 @@ bool DocView::LoadNotes(std::wstring* error) {
     return true;
 }
 
-bool DocView::PdfPageRect(int index, float& x, float& y, float& w, float& h) const {
-    if (!pdf_ || index < 0 || index >= pdf_->PageCount()) return false;
-    float z = (float)zoom_;
-    float pageBase = std::min(PageWidth() - 96.0f, 900.0f);
-    if (pageBase < 260) pageBase = std::max(180.0f, PageWidth() - 40.0f);
-    float pageW = pageBase * z;
-    float gap = 20.0f;
-    float yy = 26.0f - scrollY_;
-    for (int i = 0; i < pdf_->PageCount(); i++) {
-        float pw = 1, ph = 1;
-        pdf_->PageSize(i, pw, ph);
-        float pageH = pageW * (ph / std::max(1.0f, pw));
-        if (i == index) {
-            x = (PageWidth() - pageW) / 2 - (scrollX_ > 0 ? scrollX_ : 0);
-            y = yy;
-            w = pageW;
-            h = pageH;
-            return true;
-        }
-        yy += pageH + gap;
-    }
-    return false;
+bool DocView::PageRect(int index, float& x, float& y, float& w, float& h) const {
+    if (!paged_ || index < 0 || index >= paged_->PageCount()) return false;
+    PagedGeometry g = ComputePagedGeometry(PageWidth());
+    if (!g.valid || index >= (int)g.pages.size()) return false;
+    const auto& entry = g.pages[(size_t)index];
+    x = entry.rect.x - scrollX_;
+    y = entry.rect.y - scrollY_;
+    w = entry.rect.w;
+    h = entry.rect.h;
+    return true;
 }
 
-void DocView::LoadPdfText(int page) {
-    if (!pdf_ || page < 0 || page >= pdf_->PageCount()) return;
-    if (pdfTextCache_.find(page) != pdfTextCache_.end()) return;
-    std::vector<PdfChar> raw;
-    if (!pdf_->PageText(page, raw)) {
-        pdfTextCache_[page] = {};
+void DocView::LoadPageText(int page) {
+    if (!paged_ || page < 0 || page >= paged_->PageCount()) return;
+    if (pageTextCache_.find(page) != pageTextCache_.end()) return;
+    std::vector<PagedChar> raw;
+    if (!paged_->PageText(page, raw)) {
+        pageTextCache_[page] = {};
         return;
     }
     float pw = 1, ph = 1;
-    pdf_->PageSize(page, pw, ph);
-    if (pw <= 1 || ph <= 1) { pdfTextCache_[page] = {}; return; }
-    std::vector<PdfChar> normalized;
+    paged_->PageSize(page, pw, ph);
+    if (pw <= 1 || ph <= 1) { pageTextCache_[page] = {}; return; }
+    std::vector<PagedChar> normalized;
     normalized.reserve(raw.size());
     for (auto& c : raw) {
-        PdfChar n;
+        PagedChar n;
         n.left = c.left / pw;
         n.right = c.right / pw;
         float a = 1.0f - c.top / ph;
@@ -605,17 +593,17 @@ void DocView::LoadPdfText(int page) {
         n.ch = c.ch;
         normalized.push_back(n);
     }
-    pdfTextCache_[page] = std::move(normalized);
+    pageTextCache_[page] = std::move(normalized);
 }
 
-void DocView::FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1) {
-    bool active = pdfHighlighting_;
-    pdfHighlighting_ = false;
-    pdfHighlightDragRect_ = DRect{};
+void DocView::FinishPageHighlight(float sx0, float sy0, float sx1, float sy1) {
+    bool active = pageHighlighting_;
+    pageHighlighting_ = false;
+    pageHighlightDragRect_ = DRect{};
     if (GetCapture() == hwnd_) ReleaseCapture();
-    if (!active || pdfHighlightPage_ < 0 || !pdf_) { InvalidateAll(); return; }
+    if (!active || pageHighlightPage_ < 0 || !paged_) { InvalidateAll(); return; }
     float px = 0, py = 0, pw = 0, ph = 0;
-    if (!PdfPageRect(pdfHighlightPage_, px, py, pw, ph) || pw <= 1 || ph <= 1) {
+    if (!PageRect(pageHighlightPage_, px, py, pw, ph) || pw <= 1 || ph <= 1) {
         InvalidateAll();
         return;
     }
@@ -627,8 +615,8 @@ void DocView::FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1) {
     y1 = Clampf(y1, py, py + ph);
     if (x1 - x0 < 2 || y1 - y0 < 2) { InvalidateAll(); return; }
     DRect sel{ (x0 - px) / pw, (y0 - py) / ph, (x1 - x0) / pw, (y1 - y0) / ph };
-    LoadPdfText(pdfHighlightPage_);
-    auto& chars = pdfTextCache_[pdfHighlightPage_];
+    LoadPageText(pageHighlightPage_);
+    auto& chars = pageTextCache_[pageHighlightPage_];
     struct LineBox { float top, bottom, left, right; };
     std::vector<LineBox> lines;
     for (auto& c : chars) {
@@ -649,7 +637,7 @@ void DocView::FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1) {
         }
         if (!merged) lines.push_back({ c.top, c.bottom, c.left, c.right });
     }
-    PdfHighlight h;
+    PageHighlight h;
     h.id = nextHighlightId_++;
     h.color = CurrentInkColor();
     h.color.a = 0.34f;
@@ -678,39 +666,39 @@ void DocView::FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1) {
         stroke.color.a = 1.0f;
         stroke.width = std::max(12.0f, inkWidth_ * 4.0f);
         stroke.highlighter = true;
-        if (pdfHighlightPath_.size() < 2)
-            pdfHighlightPath_ = { { sx0, sy0 }, { sx1, sy1 } };
-        for (auto& p : pdfHighlightPath_) {
+        if (pageHighlightPath_.size() < 2)
+            pageHighlightPath_ = { { sx0, sy0 }, { sx1, sy1 } };
+        for (auto& p : pageHighlightPath_) {
             float cx = 0, cy = 0;
             if (InkScreenToContent(p.x, p.y, cx, cy)) stroke.points.push_back({ cx, cy });
         }
         if (stroke.points.size() >= 2) Ink().strokes.push_back(std::move(stroke));
-        pdfHighlightPath_.clear();
+        pageHighlightPath_.clear();
         MarkNotesDirty();
         InvalidateAll();
         return;
     }
     InkPushUndo();
-    pdfHighlights_[pdfHighlightPage_].push_back(std::move(h));
-    pdfHighlightPath_.clear();
+    pageHighlights_[pageHighlightPage_].push_back(std::move(h));
+    pageHighlightPath_.clear();
     MarkNotesDirty();
     InvalidateAll();
 }
 
-void DocView::PaintPdfHighlights(Canvas& c, int page, float x, float y, float w, float h) {
+void DocView::PaintPageHighlights(Canvas& c, int page, float x, float y, float w, float h) {
     if (!AnnotationsVisible()) return;
-    auto it = pdfHighlights_.find(page);
-    if (it != pdfHighlights_.end()) {
+    auto it = pageHighlights_.find(page);
+    if (it != pageHighlights_.end()) {
         for (auto& hl : it->second) {
             for (auto& r : hl.rects)
                 c.FillRect(x + r.x * w, y + r.y * h, r.w * w, r.h * h, hl.color);
         }
     }
-    if (pdfHighlighting_ && pdfHighlightPage_ == page) {
-        float x0 = std::min(pdfHighlightDragRect_.x, pdfHighlightDragRect_.x + pdfHighlightDragRect_.w);
-        float x1 = std::max(pdfHighlightDragRect_.x, pdfHighlightDragRect_.x + pdfHighlightDragRect_.w);
-        float y0 = std::min(pdfHighlightDragRect_.y, pdfHighlightDragRect_.y + pdfHighlightDragRect_.h);
-        float y1 = std::max(pdfHighlightDragRect_.y, pdfHighlightDragRect_.y + pdfHighlightDragRect_.h);
+    if (pageHighlighting_ && pageHighlightPage_ == page) {
+        float x0 = std::min(pageHighlightDragRect_.x, pageHighlightDragRect_.x + pageHighlightDragRect_.w);
+        float x1 = std::max(pageHighlightDragRect_.x, pageHighlightDragRect_.x + pageHighlightDragRect_.w);
+        float y0 = std::min(pageHighlightDragRect_.y, pageHighlightDragRect_.y + pageHighlightDragRect_.h);
+        float y1 = std::max(pageHighlightDragRect_.y, pageHighlightDragRect_.y + pageHighlightDragRect_.h);
         x0 = Clampf(x0, x, x + w); x1 = Clampf(x1, x, x + w);
         y0 = Clampf(y0, y, y + h); y1 = Clampf(y1, y, y + h);
         if (x1 > x0 && y1 > y0)
@@ -725,7 +713,7 @@ int DocView::InkKey() const {
     if (doc_->kind == DocKind::Json) return 3;
     if (doc_->kind == DocKind::Csv || doc_->kind == DocKind::Xlsx || doc_->kind == DocKind::Xls)
         return 100 + grid_.sheet;
-    if (doc_->kind == DocKind::Pdf) return 4;
+    if (paged_) return 4;
     if (doc_->kind == DocKind::Image) return 5;
     return 1;
 }
@@ -805,8 +793,8 @@ DocView::TextHighlight* DocView::FindTextHighlight(int id, int* index) {
     return nullptr;
 }
 
-DocView::PdfHighlight* DocView::FindPdfHighlight(int id, int* page, int* index) {
-    for (auto& entry : pdfHighlights_) {
+DocView::PageHighlight* DocView::FindPageHighlight(int id, int* page, int* index) {
+    for (auto& entry : pageHighlights_) {
         for (int i = 0; i < (int)entry.second.size(); i++) {
             if (entry.second[(size_t)i].id == id) {
                 if (page) *page = entry.first;
@@ -852,7 +840,7 @@ void DocView::ApplySelectedColor(const Color& color) {
                 h->color.a = 0.34f;
             }
         } else if (ref.kind == 4) {
-            if (auto* h = FindPdfHighlight(ref.index)) {
+            if (auto* h = FindPageHighlight(ref.index)) {
                 h->color = color;
                 h->color.a = 0.34f;
             }
@@ -886,7 +874,7 @@ void DocView::InkNormalizeSelection() {
             (ref.kind == 1 && ref.index < (int)layer.shapes.size()) ||
             (ref.kind == 2 && ref.index < (int)layer.texts.size()) ||
             (ref.kind == 3 && FindTextHighlight(ref.index)) ||
-            (ref.kind == 4 && FindPdfHighlight(ref.index)))
+            (ref.kind == 4 && FindPageHighlight(ref.index)))
             add(ref.kind, ref.index);
     }
     for (int group : groups) {
@@ -1029,9 +1017,9 @@ bool DocView::InkHitItem(float sx, float sy, InkItemRef& ref) const {
                 return true;
             }
         }
-        for (auto& entry : pdfHighlights_) {
+        for (auto& entry : pageHighlights_) {
             float px = 0, py = 0, pw = 0, ph = 0;
-            if (!PdfPageRect(entry.first, px, py, pw, ph)) continue;
+            if (!PageRect(entry.first, px, py, pw, ph)) continue;
             for (int i = (int)entry.second.size() - 1; i >= 0; i--) {
                 auto& h = entry.second[(size_t)i];
                 for (auto& r : h.rects) {
@@ -1465,11 +1453,11 @@ void DocView::DeleteInkSelection() {
                 textHighlights_.erase(textHighlights_.begin() + idx);
         } else if (ref.kind == 4) {
             int page = -1, idx = -1;
-            if (FindPdfHighlight(ref.index, &page, &idx) && page >= 0 && idx >= 0) {
-                auto hit = pdfHighlights_.find(page);
-                if (hit != pdfHighlights_.end()) {
+            if (FindPageHighlight(ref.index, &page, &idx) && page >= 0 && idx >= 0) {
+                auto hit = pageHighlights_.find(page);
+                if (hit != pageHighlights_.end()) {
                     hit->second.erase(hit->second.begin() + idx);
-                    if (hit->second.empty()) pdfHighlights_.erase(hit);
+                    if (hit->second.empty()) pageHighlights_.erase(hit);
                 }
             }
         }
@@ -1511,7 +1499,7 @@ void DocView::GroupInkSelection(bool group) {
     InvalidateAll();
 }
 
-void DocView::SetPdfHighlighter() {
+void DocView::SetPageHighlighter() {
     if (!CanAnnotate()) return;
     if (!inkMode_) SetInkMode(true);
     inkTool_ = INK_TOOL_HIGHLIGHT;
@@ -1529,7 +1517,7 @@ void DocView::InkPushUndo() {
     snap.shapes = layer.shapes;
     snap.texts = layer.texts;
     snap.textHighlights = textHighlights_;
-    snap.pdfHighlights = pdfHighlights_;
+    snap.pdfHighlights = pageHighlights_;
     layer.undo.push_back(std::move(snap));
     if (layer.undo.size() > 60) layer.undo.erase(layer.undo.begin());
     layer.redo.clear();
@@ -1545,7 +1533,7 @@ void DocView::InkUndo() {
     current.shapes = layer.shapes;
     current.texts = layer.texts;
     current.textHighlights = textHighlights_;
-    current.pdfHighlights = pdfHighlights_;
+    current.pdfHighlights = pageHighlights_;
     layer.redo.push_back(std::move(current));
     if (layer.redo.size() > 60) layer.redo.erase(layer.redo.begin());
     InkSnapshot snap = std::move(layer.undo.back());
@@ -1554,7 +1542,7 @@ void DocView::InkUndo() {
     layer.shapes = std::move(snap.shapes);
     layer.texts = std::move(snap.texts);
     textHighlights_ = std::move(snap.textHighlights);
-    pdfHighlights_ = std::move(snap.pdfHighlights);
+    pageHighlights_ = std::move(snap.pdfHighlights);
     inkSelection_.clear();
     MarkNotesDirty();
     InvalidateAll();
@@ -1569,7 +1557,7 @@ void DocView::InkRedo() {
     current.shapes = layer.shapes;
     current.texts = layer.texts;
     current.textHighlights = textHighlights_;
-    current.pdfHighlights = pdfHighlights_;
+    current.pdfHighlights = pageHighlights_;
     layer.undo.push_back(std::move(current));
     if (layer.undo.size() > 60) layer.undo.erase(layer.undo.begin());
     InkSnapshot snap = std::move(layer.redo.back());
@@ -1578,7 +1566,7 @@ void DocView::InkRedo() {
     layer.shapes = std::move(snap.shapes);
     layer.texts = std::move(snap.texts);
     textHighlights_ = std::move(snap.textHighlights);
-    pdfHighlights_ = std::move(snap.pdfHighlights);
+    pageHighlights_ = std::move(snap.pdfHighlights);
     inkSelection_.clear();
     MarkNotesDirty();
     InvalidateAll();
@@ -1750,7 +1738,7 @@ void DocView::InkClear() {
     auto& layer = Ink();
     bool hasLayer = !layer.strokes.empty() || !layer.shapes.empty() || !layer.texts.empty();
     bool hasHighlights = !textHighlights_.empty() || !textHighlightPending_.empty() ||
-                         !pdfHighlights_.empty();
+                         !pageHighlights_.empty();
     if (!hasLayer && !hasHighlights && inkCurrent_.points.empty() && !inkShapeDrawing_) return;
     InkPushUndo();
     layer.strokes.clear();
@@ -1759,8 +1747,8 @@ void DocView::InkClear() {
     textHighlights_.clear();
     textHighlightPending_.clear();
     textHighlighting_ = false;
-    pdfHighlights_.clear();
-    pdfHighlighting_ = false;
+    pageHighlights_.clear();
+    pageHighlighting_ = false;
     inkSelection_.clear();
     inkCurrent_.points.clear();
     inkCurrent_.ResetInkFit();
@@ -2322,7 +2310,7 @@ void DocView::PaintInkToolbar(Canvas& c) {
     {
         bool hasContent = !Ink().strokes.empty() || !Ink().shapes.empty() || !Ink().texts.empty() ||
                           !textHighlights_.empty() || !textHighlightPending_.empty() ||
-                          !pdfHighlights_.empty();
+                          !pageHighlights_.empty();
         bool canUndo = !Ink().undo.empty();
         bool canRedo = !Ink().redo.empty();
         std::vector<InkUiItem> actions;
@@ -2815,7 +2803,7 @@ void DocView::InkBegin(float x, float y) {
     }
     if (inkTool_ == INK_TOOL_HIGHLIGHT) {
         // Text-aware highlight for rendered text; freehand fallback elsewhere.
-        if (CanHighlightPdf()) return;
+        if (CanHighlightPage()) return;
         if (BeginTextHighlight(x, y)) return;
         InkPushUndo();
         inkCurrent_ = InkStroke{};
@@ -2975,10 +2963,10 @@ void DocView::InkEraseAt(float x, float y) {
 
     // Text highlights are not ink strokes; hit-test their actual DWrite ranges.
     CollectTextHighlightHits(x, y, radius, textHits);
-    if (!pdfHighlights_.empty()) {
-        for (auto& entry : pdfHighlights_) {
+    if (!pageHighlights_.empty()) {
+        for (auto& entry : pageHighlights_) {
             float px = 0, py = 0, pw = 0, ph = 0;
-            if (!PdfPageRect(entry.first, px, py, pw, ph)) continue;
+            if (!PageRect(entry.first, px, py, pw, ph)) continue;
             for (int i = 0; i < (int)entry.second.size(); i++) {
                 for (auto& r : entry.second[(size_t)i].rects) {
                     float rx = px + r.x * pw, ry = py + r.y * ph;
@@ -3010,11 +2998,11 @@ void DocView::InkEraseAt(float x, float y) {
             return a.first != b.first ? a.first < b.first : a.second > b.second;
         });
         for (auto& hit : pdfHits) {
-            auto it = pdfHighlights_.find(hit.first);
-            if (it == pdfHighlights_.end()) continue;
+            auto it = pageHighlights_.find(hit.first);
+            if (it == pageHighlights_.end()) continue;
             if (hit.second >= 0 && hit.second < (int)it->second.size())
                 it->second.erase(it->second.begin() + hit.second);
-            if (it->second.empty()) pdfHighlights_.erase(it);
+            if (it->second.empty()) pageHighlights_.erase(it);
         }
         MarkNotesDirty();
     }
@@ -3263,7 +3251,7 @@ void DocView::SetInkMode(bool on) {
         inkDragMode_ = 0;
         inkLassoing_ = false;
         inkLasso_.clear();
-        pdfHighlighting_ = false;
+        pageHighlighting_ = false;
         inkSelection_.clear();
         if (GetCapture() == hwnd_) ReleaseCapture();
     }
@@ -3314,7 +3302,7 @@ void DocView::InkOpenComment(int kind, int id, float sx, float sy) {
         note = h->note;
         quote = h->quote;
     } else if (kind == 4) {
-        PdfHighlight* h = FindPdfHighlight(id);
+        PageHighlight* h = FindPageHighlight(id);
         if (!h) return;
         note = h->note;
         quote = h->quote;
@@ -3386,7 +3374,7 @@ void DocView::InkCommitComment() {
         InkPushUndo();
         h->note = text;
     } else if (kind == 4) {
-        PdfHighlight* h = FindPdfHighlight(id);
+        PageHighlight* h = FindPageHighlight(id);
         if (!h) return;
         InkPushUndo();
         h->note = text;
@@ -3429,7 +3417,7 @@ void DocView::PaintComments(Canvas& c) {
     std::vector<Item> items;
     for (auto& h : textHighlights_)
         if (!h.note.empty()) items.push_back({ 3, h.id, h.note, h.quote });
-    for (auto& entry : pdfHighlights_)
+    for (auto& entry : pageHighlights_)
         for (auto& h : entry.second)
             if (!h.note.empty()) items.push_back({ 4, h.id, h.note, h.quote });
     const float viewW = c.widthDip(), viewH = c.heightDip();

@@ -233,7 +233,7 @@ bool PdfDocument::PageSize(int index, float& width, float& height) const {
 
 bool PdfDocument::passwordProtected() const { return false; }
 
-bool PdfDocument::PageText(int index, std::vector<PdfChar>& chars) {
+bool PdfDocument::PageText(int index, std::vector<PagedChar>& chars) {
     chars.clear();
     if (!impl_->doc || index < 0 || index >= (int)impl_->sizes.size()) return false;
     if (!g_api.loadTextPage || !g_api.closeTextPage || !g_api.countChars ||
@@ -253,7 +253,7 @@ bool PdfDocument::PageText(int index, std::vector<PdfChar>& chars) {
         for (int i = 0; i < count; i++) {
             double left = 0, right = 0, bottom = 0, top = 0;
             if (!g_api.getCharBox(text, i, &left, &right, &bottom, &top)) continue;
-            PdfChar ch;
+            PagedChar ch;
             ch.left = (float)std::min(left, right);
             ch.right = (float)std::max(left, right);
             ch.bottom = (float)std::min(bottom, top);

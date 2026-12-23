@@ -81,6 +81,12 @@ enum : int {
     CMD_GROUP_INK,
     CMD_UNGROUP_INK,
     CMD_HIGHLIGHT_PDF,
+    CMD_FIND,
+    CMD_FIND_NEXT,
+    CMD_FIND_PREV,
+    CMD_GOTO_PAGE,
+    CMD_FIT_WIDTH,
+    CMD_TWO_PAGE,
     CMD_EXPORT,
     CMD_OPEN_FOLDER,
     CMD_PATH,
@@ -171,6 +177,10 @@ const std::vector<ShortcutCommandDef>& ShortcutCommands() {
         { L"inkungroup", L"取消组合", CMD_UNGROUP_INK, false, { { ShortcutCtrl | ShortcutShift, 'G' } } },
         { L"inkdelete", L"删除笔迹", CMD_DELETE_INK, false, { { 0, VK_DELETE } } },
         { L"highlightpdf", L"荧光笔", CMD_HIGHLIGHT_PDF, false, { { ShortcutCtrl | ShortcutShift, 'H' } } },
+        { L"find", L"查找文本", CMD_FIND, false, { { ShortcutCtrl, 'F' } } },
+        { L"findnext", L"下一个匹配", CMD_FIND_NEXT, false, { { 0, VK_F3 } } },
+        { L"findprev", L"上一个匹配", CMD_FIND_PREV, false, { { ShortcutShift, VK_F3 } } },
+        { L"gotopage", L"跳转页码", CMD_GOTO_PAGE, false, { } },
         { L"export", L"导出图片", CMD_EXPORT, false, { { ShortcutCtrl | ShortcutShift, 'E' } } },
         { L"copy", L"复制", CMD_COPY, true, { { ShortcutCtrl, 'C' } } },
         { L"scrollup", L"向上滚动", CMD_SCROLL_UP, true, { { 0, VK_UP } } },
@@ -3343,7 +3353,61 @@ private:
             if (DocView* v = ActiveView()) v->GroupInkSelection(false);
             break;
         case CMD_HIGHLIGHT_PDF:
-            if (DocView* v = ActiveView()) v->SetPdfHighlighter();
+            if (DocView* v = ActiveView()) v->SetPageHighlighter();
+            break;
+        case CMD_FIND: {
+            DocView* v = ActiveView();
+            if (v && v->CanSearchText()) {
+                if (v->FindVisible()) v->CloseFindBar();
+                else v->OpenFindBar();
+                InvalidateChrome();
+            } else {
+                ShowToast(TranslateUi(L"当前格式不支持分页文本查找"));
+            }
+            break;
+        }
+        case CMD_FIND_NEXT:
+            if (DocView* v = ActiveView(); v && v->CanSearchText()) v->FindNext(1);
+            break;
+        case CMD_FIND_PREV:
+            if (DocView* v = ActiveView(); v && v->CanSearchText()) v->FindNext(-1);
+            break;
+        case CMD_GOTO_PAGE:
+            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+                int total = v->PageCount();
+                int current = v->CurrentPageNumber();
+                if (current < 1) current = 1;
+                bool ok = false;
+                std::wstring prompt = TranslateUi(L"输入页码") + L" (1 - " +
+                                      std::to_wstring(total) + L")";
+                std::wstring input = ShowTextInput(hwnd_, TranslateUi(L"跳转页码"), prompt,
+                                                   std::to_wstring(current), false, settings_.dark, &ok);
+                if (ok) {
+                    wchar_t* end = nullptr;
+                    long page = wcstol(input.c_str(), &end, 10);
+                    while (end && (*end == L' ' || *end == L'\t')) end++;
+                    bool valid = end && end != input.c_str() && *end == L'\0' &&
+                                 page >= 1 && page <= total;
+                    if (valid) {
+                        v->ScrollToPage((int)page - 1);
+                        InvalidateChrome();
+                    } else {
+                        ShowToast(TranslateUi(L"页码超出范围"));
+                    }
+                }
+            }
+            break;
+        case CMD_FIT_WIDTH:
+            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+                v->SetPageFitWidth(!v->PageFitWidth());
+                InvalidateChrome();
+            }
+            break;
+        case CMD_TWO_PAGE:
+            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+                v->SetTwoPage(!v->TwoPage());
+                InvalidateChrome();
+            }
             break;
         case CMD_EXPORT: {
             DocView* v = ActiveView();
@@ -3976,9 +4040,12 @@ private:
     void SetZoom(double z) {
         z = std::max(0.6, std::min(2.5, z));
         z = std::round(z * 100.0) / 100.0;
-        if (std::abs(z - settings_.zoom) < 0.001) return;
-        settings_.zoom = z;
-        settings_.Save();
+        if (std::abs(z - settings_.zoom) >= 0.001) {
+            settings_.zoom = z;
+            settings_.Save();
+        }
+        // Always forward: pressing Zoom In/Reset while fit-width is active
+        // must return the reader to an explicit percentage.
         ForEachView([z](DocView* v) { v->SetZoom(z); });
         InvalidateChrome();
     }
@@ -4499,8 +4566,16 @@ private:
             else if (doc->kind == DocKind::Json) s += L"  ·  JSON 树";
             else if (doc->kind == DocKind::Csv || doc->kind == DocKind::Xlsx || doc->kind == DocKind::Xls)
                 s += L"  ·  可拖动列宽 / 行高";
-            else if (doc->kind == DocKind::Pdf) s += L"  ·  PDF 页面";
+            else if (view->SupportsPagedReading()) s += L"  ·  " + TranslateUi(L"分页文档");
             else if (doc->kind == DocKind::Image) s += L"  ·  图片视图";
+            if (view->SupportsPagedReading()) {
+                int page = view->CurrentPageNumber();
+                if (page > 0)
+                    s += L"  ·  第 " + std::to_wstring(page) + L" / " +
+                         std::to_wstring(view->PageCount()) + L" 页";
+                if (view->PageFitWidth()) s += L"  ·  适合宽度";
+                if (view->TwoPage()) s += L"  ·  双页";
+            }
             if (view->InkMode()) s += L"  ·  画笔注释";
             if (doc->renderMs >= 0.5)
                 s += L"  ·  渲染 " + std::to_wstring((int)std::lround(doc->renderMs)) + L" ms";
@@ -4565,7 +4640,17 @@ private:
             addRight(CMD_EDIT, 58, view->IsEditing() ? L"完成" : L"编辑", L"", view->IsEditing(),
                      true, 25);
         }
-        addRight(CMD_ZOOM_OUT, 36, L"\u2212", L"", false, true, 20);
+        if (view && view->SupportsPagedReading() && !editing) {
+            int current = view->CurrentPageNumber();
+            int total = view->PageCount();
+            std::wstring pageText = TranslateUi(L"第 ") + std::to_wstring(current) +
+                                    L" / " + std::to_wstring(total) + TranslateUi(L" 页");
+            addRight(CMD_FIND, 68, L"查找", L"\uE721", view->FindVisible(), view->CanSearchText(), 68);
+            addRight(CMD_GOTO_PAGE, 98, pageText, L"", false, true, 67);
+            addRight(CMD_FIT_WIDTH, 64, L"适宽", L"", view->PageFitWidth(), true, 66);
+            addRight(CMD_TWO_PAGE, 64, L"双页", L"", view->TwoPage(), true, 65);
+        }
+        addRight(CMD_ZOOM_OUT, 36, L"−", L"", false, true, 20);
         addRight(CMD_ZOOM_RESET, 54, std::to_wstring((int)std::lround(settings_.zoom * 100)) + L"%",
                  L"", false, true, 20);
         addRight(CMD_ZOOM_IN, 36, L"+", L"", false, true, 20);

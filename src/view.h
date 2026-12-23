@@ -2,6 +2,7 @@
 #include "common.h"
 #include "document.h"
 #include "pdf.h"
+#include "core/text_search.h"
 #include <functional>
 #include <map>
 #include <memory>
@@ -187,11 +188,28 @@ public:
     void PasteInkSelection();
     void DeleteInkSelection();
     void GroupInkSelection(bool group);
-    void SetPdfHighlighter();
-    bool CanHighlightPdf() const { return pdf_ && doc_ && doc_->kind == DocKind::Pdf && !sourceMode_; }
+    void SetPageHighlighter();
+    bool CanHighlightPage() const { return paged_ && doc_ && !sourceMode_; }
     void ExpandJson(bool expand);
     void FocusView();
     void RefreshLayout();
+
+    // Generic paged-reading capabilities. Every paged format enters through
+    // PagedDocument, so non-paged formats such as Markdown simply report false.
+    bool SupportsPagedReading() const;
+    bool CanSearchText() const;
+    int PageCount() const { return paged_ ? paged_->PageCount() : 0; }
+    int CurrentPageNumber() const;
+    bool ScrollToPage(int index);
+    bool PageFitWidth() const { return pageFitWidth_; }
+    bool TwoPage() const { return twoPage_; }
+    void SetPageFitWidth(bool on);
+    void SetTwoPage(bool on);
+    void OpenFindBar();
+    void CloseFindBar();
+    bool FindVisible() const { return findVisible_; }
+    void FindNext(int dir);
+    void FindQueryChanged();
 
 private:
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -203,7 +221,7 @@ private:
     Settings* settings_ = nullptr;
     DocViewEvents events_;
     std::unique_ptr<Document> doc_;
-    std::shared_ptr<PdfDocument> pdf_;
+    std::shared_ptr<PdfDocument> paged_;
     std::wstring errorMessage_;
     std::wstring errorPath_;
     std::wstring errorSource_;
@@ -324,7 +342,7 @@ private:
         std::wstring quote;
         std::wstring note;
     };
-    struct PdfHighlight {
+    struct PageHighlight {
         std::vector<DRect> rects; // normalized page coordinates, y down
         Color color = Color(1.0f, 0.82f, 0.18f, 0.34f);
         int id = 0;
@@ -336,7 +354,7 @@ private:
         std::vector<InkShape> shapes;
         std::vector<InkText> texts;
         std::vector<TextHighlight> textHighlights;
-        std::map<int, std::vector<PdfHighlight>> pdfHighlights;
+        std::map<int, std::vector<PageHighlight>> pdfHighlights;
     };
     struct InkLayer {
         std::vector<InkStroke> strokes;
@@ -407,7 +425,7 @@ private:
     float inkDragStartAngle_ = 0.0f;
     InkSnapshot inkDragBase_;
     DRect inkSelectionBarRect_;
-    std::map<int, std::vector<PdfHighlight>> pdfHighlights_;
+    std::map<int, std::vector<PageHighlight>> pageHighlights_;
     std::vector<TextHighlight> textHighlights_;
     struct CommentIcon {
         DRect rect;
@@ -418,7 +436,7 @@ private:
         bool active = false;
         bool dragging = false;
         bool moved = false;
-        bool pdf = false;
+        bool paged = false;
         int ab = 0, ap = 0, fb = 0, fp = 0;
         int apage = -1, achar = 0, fpage = -1, fchar = 0;
         float downX = 0, downY = 0;
@@ -445,12 +463,12 @@ private:
     int textHighlightStartPos_ = 0;
     int textHighlightEndBlock_ = 0;
     int textHighlightEndPos_ = 0;
-    std::map<int, std::vector<PdfChar>> pdfTextCache_;
-    bool pdfHighlighting_ = false;
-    int pdfHighlightPage_ = -1;
-    DRect pdfHighlightPageRect_;
-    DRect pdfHighlightDragRect_;
-    std::vector<InkPoint> pdfHighlightPath_;
+    std::map<int, std::vector<PagedChar>> pageTextCache_;
+    bool pageHighlighting_ = false;
+    int pageHighlightPage_ = -1;
+    DRect pageHighlightPageRect_;
+    DRect pageHighlightDragRect_;
+    std::vector<InkPoint> pageHighlightPath_;
     bool notesDirty_ = false;
     std::wstring notesError_;
     int dragging_ = 0;        // 1 column, 2 row
@@ -492,15 +510,56 @@ private:
         bool built = false;
     } source_;
 
-    struct PdfState {
+    struct PagedGeometry {
+        struct Entry {
+            DRect rect;
+            float pageW = 0;
+            float pageH = 0;
+        };
+        std::vector<Entry> pages;
+        float contentW = 0;
+        float contentH = 0;
+        bool valid = false;
+    };
+    PagedGeometry ComputePagedGeometry(float viewW) const;
+    int CurrentPageIndex() const;
+    void ScrollToFindMatch(const lithemd::core::TextSearchMatch& match);
+    void ResetFindState();
+    void EnsureFindIndex();
+    void RunFindSearch(bool scrollToFirst);
+    void PaintFindBar(class Canvas& c);
+    void PaintPageSearchHighlights(class Canvas& c, int page, float x, float y, float w, float h);
+    void UpdateFindRects(float viewW);
+    bool HandleFindClick(float x, float y);
+    void CreateFindEdit();
+    HWND findEdit_ = nullptr;
+    HFONT findEditFont_ = nullptr;
+    HBRUSH findEditBrush_ = nullptr;
+    bool findVisible_ = false;
+    std::wstring findQuery_;
+    std::vector<lithemd::core::TextSearchMatch> findMatches_;
+    int findCurrent_ = -1;
+    std::unique_ptr<lithemd::core::TextSearchIndex> findIndex_;
+    bool findIndexReady_ = false;
+    DRect findBarRect_{};
+    DRect findEditRect_{};
+    DRect findPrevRect_{};
+    DRect findNextRect_{};
+    DRect findCloseRect_{};
+    bool pageFitWidth_ = false;
+    bool twoPage_ = false;
+    bool twoPageAutoFit_ = false;
+
+    struct PagedState {
         std::vector<std::shared_ptr<ImageRef>> pages;
         std::vector<int> renderedWidth;
+        std::vector<std::pair<float, float>> pageSizes;
         float scrollY = 0;
         float scrollX = 0;
         float contentWidth = 0;
         bool loaded = false;
         std::wstring error;
-    } pdfState_;
+    } pagedState_;
 
     void BuildSource();
     void BuildJson();
@@ -514,7 +573,7 @@ private:
     void PaintSource(class Canvas& c);
     void PaintJson(class Canvas& c);
     void PaintGrid(class Canvas& c);
-    void PaintPdf(class Canvas& c);
+    void PaintPaged(class Canvas& c);
     void PaintImage(class Canvas& c);
     void RebuildGridWidths();
     void ImageDisplaySize(float viewW, float viewH, float& outW, float& outH) const;
@@ -559,15 +618,15 @@ private:
     void InkSelectEndDrag();
     void InkApplySelectionTransform(int mode, float dx, float dy, float scale, float angle);
     void InkPaintSelection(class Canvas& c);
-    bool PdfPageRect(int index, float& x, float& y, float& w, float& h) const;
-    void LoadPdfText(int page);
-    void FinishPdfHighlight(float sx0, float sy0, float sx1, float sy1);
+    bool PageRect(int index, float& x, float& y, float& w, float& h) const;
+    void LoadPageText(int page);
+    void FinishPageHighlight(float sx0, float sy0, float sx1, float sy1);
     bool BeginTextHighlight(float sx, float sy);
     void UpdateTextHighlight(float sx, float sy);
     void FinishTextHighlight();
     void PaintTextHighlights(class Canvas& c);
     void CollectTextHighlightHits(float sx, float sy, float radius, std::vector<int>& hits) const;
-    void PaintPdfHighlights(class Canvas& c, int page, float x, float y, float w, float h);
+    void PaintPageHighlights(class Canvas& c, int page, float x, float y, float w, float h);
     void InkClear();
     void CancelInkAutoShape();
     void ScheduleInkAutoShape();
@@ -581,7 +640,7 @@ private:
     void InkTextBoxSize(const InkText& text, float& w, float& h) const;
     void InkApplyTextStyle(int action);
     TextHighlight* FindTextHighlight(int id, int* index = nullptr);
-    PdfHighlight* FindPdfHighlight(int id, int* page = nullptr, int* index = nullptr);
+    PageHighlight* FindPageHighlight(int id, int* page = nullptr, int* index = nullptr);
     bool HighlightBoundsScreen(int kind, int id, float& x0, float& y0, float& x1, float& y1) const;
     bool SelectionHasVector() const;
     void ApplySelectedColor(const Color& color);
@@ -593,9 +652,9 @@ private:
     void InkCloseCommentEditor();
     void OpenCommentForSelection();
     bool ReadSelDocHit(float sx, float sy, int& block, int& pos, float& cx, float& cy) const;
-    bool ReadSelPdfHit(float sx, float sy, int& page, int& ch, float& cx, float& cy);
+    bool ReadSelPageHit(float sx, float sy, int& page, int& ch, float& cx, float& cy);
     bool ReadSelDocRects(std::vector<DRect>& rects) const;
-    bool ReadSelPdfRects(int page, std::vector<DRect>& rects);
+    bool ReadSelPageRects(int page, std::vector<DRect>& rects);
     bool ReadSelBounds(DRect& bounds);
     std::wstring ReadSelText() const;
     void ReadSelClear();

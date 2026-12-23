@@ -3,6 +3,7 @@
 #include "core/edit_session.h"
 #include "core/text_codec.h"
 #include "core/tutorial_model.h"
+#include "core/text_search.h"
 
 #include <cstdio>
 #include <string>
@@ -113,6 +114,38 @@ int main() {
     Tutorial bad;
     Check(!ParseTutorial(L"{ not json", bad, nullptr), "tutorial rejects bad json");
     Check(!ParseTutorial(L"{\"id\":\"x\"}", bad, nullptr), "tutorial rejects no steps");
+
+    // Generic paged text search (no OCR): folding, whitespace and page mapping.
+    {
+        auto makePage = [](const std::wstring& text) {
+            std::vector<PagedChar> chars;
+            for (wchar_t ch : text) {
+                PagedChar c;
+                c.ch = ch;
+                c.left = c.bottom = 0;
+                c.right = c.top = 1;
+                chars.push_back(c);
+            }
+            return chars;
+        };
+        TextSearchIndex index;
+        index.AddPage(0, makePage(L"Hello   World"));
+        index.AddPage(1, makePage(L"第二页 hello"));
+        index.AddPage(2, makePage(L"   \n\t"));
+        auto hello = index.Search(L"hello");
+        Check(hello.size() == 2, "search finds case-insensitive matches");
+        Check(hello.size() == 2 && hello[0].page == 0 && hello[0].start == 0 && hello[0].count == 5,
+              "search maps page and glyph span");
+        auto phrase = index.Search(L"helloworld");
+        Check(phrase.size() == 1 && phrase[0].page == 0 && phrase[0].count == 13,
+              "search ignores whitespace across words");
+        auto fullWidth = index.Search(L"ＨＥＬＬＯ");
+        Check(fullWidth.size() == 2, "search folds fullwidth latin");
+        Check(index.Search(L"   ").empty(), "search ignores empty query");
+        Check(index.Search(L"missing").empty(), "search reports no result");
+        auto cjk = index.Search(L"第二页");
+        Check(cjk.size() == 1 && cjk[0].page == 1, "search finds CJK text");
+    }
 
     if (failures == 0) {
         std::printf("ALL CORE TESTS PASSED\n");

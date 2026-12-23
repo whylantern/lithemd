@@ -16,6 +16,11 @@ std::vector<std::pair<std::wstring, std::wstring>> g_pairs;
 const std::map<std::wstring, std::wstring>& EnglishMap() {
     static const std::map<std::wstring, std::wstring> map = {
         { L"打开", L"Open" }, { L"刷新", L"Refresh" }, { L"保存", L"Save" },
+        { L"查找", L"Search" }, { L"适宽", L"Fit width" }, { L"双页", L"Two pages" },
+        { L"跳转页码", L"Go to page" }, { L"输入页码", L"Enter page number" },
+        { L"页码超出范围", L"Page number is out of range" },
+        { L"无结果", L"No results" },
+        { L"当前格式不支持分页文本查找", L"This format does not support paged text search" },
         { L"导出", L"Export" }, { L"设置", L"Settings" }, { L"浅色", L"Light" },
         { L"深色", L"Dark" }, { L"源码", L"Source" }, { L"预览", L"Preview" },
         { L"大纲", L"Outline" }, { L"画笔", L"Draw" }, { L"折叠", L"Collapse" },
@@ -158,7 +163,7 @@ const std::map<std::wstring, std::wstring>& EnglishMap() {
         { L"已加载全部最近记录", L"All recent files loaded" },
         { L"打开一个文件后，最近记录会显示在这里。", L"Recent files will appear here." },
         { L"Ctrl+O   ·   也可以把文件直接拖进窗口", L"Ctrl+O   ·   or drop a file here" },
-        { L"图片视图", L"Image view" }, { L"PDF 页面", L"PDF page" },
+        { L"图片视图", L"Image view" }, { L"PDF 页面", L"PDF page" }, { L"分页文档", L"Paged document" },
         { L"可拖动列宽 / 行高", L"Drag column / row edges" }, { L"画笔注释", L"Ink annotations" },
         { L"渲染 ", L"Rendered " }, { L"第 ", L"Page " }, { L" 页", L"" },
 

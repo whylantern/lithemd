@@ -5,13 +5,9 @@
 #include <vector>
 #include <memory>
 #include <cstdint>
+#include "core/paged_document.h"
 
-struct PdfChar {
-    float left = 0, top = 0, right = 0, bottom = 0;
-    wchar_t ch = 0;
-};
-
-class PdfDocument {
+class PdfDocument : public PagedDocument {
 public:
     PdfDocument();
     ~PdfDocument();
@@ -19,10 +15,11 @@ public:
     PdfDocument& operator=(const PdfDocument&) = delete;
 
     bool Load(const std::wstring& path, std::wstring& error);
-    int PageCount() const;
-    bool PageSize(int index, float& width, float& height) const;
-    bool PageText(int index, std::vector<PdfChar>& chars);
-    bool RenderPage(int index, int targetWidth, std::vector<uint8_t>& png, std::wstring& error);
+    int PageCount() const override;
+    bool PageSize(int index, float& width, float& height) const override;
+    bool PageText(int index, std::vector<PagedChar>& chars) override;
+    bool RenderPage(int index, int targetWidth, std::vector<uint8_t>& png,
+                    std::wstring& error) override;
     bool passwordProtected() const;
 
 private:
