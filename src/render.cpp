@@ -649,6 +649,34 @@ void Canvas::DrawStrokePath(const D2D1_POINT_2F* points, size_t count, const Col
     }
     target_->DrawGeometry(geometry.Get(), b, thickness, style.Get());
 }
+void Canvas::DrawStrokeCurve(const D2D1_POINT_2F* points, size_t count, const Color& c,
+                             float thickness, bool round) {
+    if (!target_ || !points || count < 4) return;
+    auto* b = Brush(c);
+    if (!b) return;
+    ComPtr<ID2D1PathGeometry> geometry;
+    if (FAILED(Engine::Instance().D2D()->CreatePathGeometry(&geometry))) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geometry->Open(&sink))) return;
+    sink->BeginFigure(points[0], D2D1_FIGURE_BEGIN_FILLED);
+    for (size_t i = 0; i + 3 < count; i += 3) {
+        sink->AddBezier(D2D1::BezierSegment(points[i + 1], points[i + 2], points[i + 3]));
+    }
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    sink->Close();
+    ComPtr<ID2D1StrokeStyle> style;
+    if (round) {
+        D2D1_STROKE_STYLE_PROPERTIES props{};
+        props.startCap = D2D1_CAP_STYLE_ROUND;
+        props.endCap = D2D1_CAP_STYLE_ROUND;
+        props.dashCap = D2D1_CAP_STYLE_ROUND;
+        props.lineJoin = D2D1_LINE_JOIN_ROUND;
+        props.miterLimit = 1.0f;
+        props.dashStyle = D2D1_DASH_STYLE_SOLID;
+        Engine::Instance().D2D()->CreateStrokeStyle(props, nullptr, 0, &style);
+    }
+    target_->DrawGeometry(geometry.Get(), b, thickness, style.Get());
+}
 void Canvas::FillCircle(float cx, float cy, float r, const Color& c) {
     if (!target_) return;
     auto* b = Brush(c);

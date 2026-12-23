@@ -66,6 +66,16 @@ struct InkStroke {
     float width = 3.0f;
     int group = 0;
     bool highlighter = false;
+    // Lazy Windows Ink Bezier fit (3*N+1 control points in content space).
+    // Kept out of serialization; rebuilt when the source point count changes.
+    std::vector<InkPoint> inkFitPoints;
+    size_t inkFitSourceCount = 0;
+    bool inkFitReady = false;
+    void ResetInkFit() {
+        inkFitPoints.clear();
+        inkFitSourceCount = 0;
+        inkFitReady = false;
+    }
 };
 
 struct InkShape {
@@ -564,7 +574,7 @@ private:
     void RecognizeInkShape();
     void FinalizeInkSegment();
     void InkScaleForZoom(float factor);
-    void InkDrawStroke(class Canvas& c, const InkStroke& stroke);
+    void InkDrawStroke(class Canvas& c, InkStroke& stroke);
     void InkDrawShape(class Canvas& c, const InkShape& shape);
     void InkDrawTextItem(class Canvas& c, const InkText& text);
     float InkTextWidth(const std::wstring& text, float size) const;

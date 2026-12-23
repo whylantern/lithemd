@@ -4,6 +4,7 @@
 #include "latex.h"
 #include "pdf.h"
 #include "i18n.h"
+#include "platform/win32/ink_fit.h"
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
@@ -244,6 +245,7 @@ void DocView::ClearAnnotations() {
     textHighlightPending_.clear();
     textHighlighting_ = false;
     inkCurrent_.points.clear();
+    inkCurrent_.ResetInkFit();
     inkCurrentShape_ = InkShape{};
     inkDrawing_ = false;
     inkFreehandActive_ = false;
@@ -1309,6 +1311,7 @@ void DocView::InkApplySelectionTransform(int mode, float dx, float dy, float sca
         if (ref.kind == 0 && ref.index >= 0 && ref.index < (int)layer.strokes.size()) {
             auto& s = layer.strokes[(size_t)ref.index];
             for (auto& p : s.points) movePoint(p);
+            for (auto& p : s.inkFitPoints) movePoint(p);
             if (mode == 2) s.width *= scale;
         } else if (ref.kind == 1 && ref.index >= 0 && ref.index < (int)layer.shapes.size()) {
             auto& s = layer.shapes[(size_t)ref.index];
@@ -1414,6 +1417,7 @@ void DocView::PasteInkSelection() {
     for (auto& s : inkClipboard_.strokes) {
         InkStroke copy = s;
         for (auto& p : copy.points) { p.x += ox; p.y += oy; }
+        for (auto& p : copy.inkFitPoints) { p.x += ox; p.y += oy; }
         copy.group = remapGroup(copy.group);
         layer.strokes.push_back(std::move(copy));
         inkSelection_.push_back({ 0, (int)layer.strokes.size() - 1 });
@@ -1590,6 +1594,7 @@ void DocView::FinalizeInkSegment() {
         InkPoint first = inkCurrent_.points.front();
         InkPoint last = inkCurrent_.points.back();
         inkCurrent_.points.clear();
+    inkCurrent_.ResetInkFit();
         inkCurrent_.points.push_back(first);
         inkCurrent_.points.push_back(last);
     }
@@ -1598,6 +1603,7 @@ void DocView::FinalizeInkSegment() {
         MarkNotesDirty();
     }
     inkCurrent_.points.clear();
+    inkCurrent_.ResetInkFit();
     inkDrawing_ = false;
 }
 
@@ -1623,20 +1629,8 @@ void DocView::RecognizeInkShape() {
     if (stroke.highlighter) return;
 
     auto fitCurve = [&]() {
-        // The user held still without completing a recognizable geometric
-        // shape. Smooth the freehand curve once so the held stroke settles
-        // into a clean line instead of remaining visibly jittery.
-        auto& p = inkCurrent_.points;
-        if (p.size() >= 8) {
-            std::vector<InkPoint> smoothed = p;
-            for (int pass = 0; pass < 2; pass++) {
-                for (size_t i = 1; i + 1 < p.size(); i++) {
-                    smoothed[i].x = (p[i - 1].x + p[i].x * 2.0f + p[i + 1].x) * 0.25f;
-                    smoothed[i].y = (p[i - 1].y + p[i].y * 2.0f + p[i + 1].y) * 0.25f;
-                }
-                p = smoothed;
-            }
-        }
+        // Freehand smoothing is handled at render time by the Windows Ink
+        // Bezier fit; the hold-to-recognize path no longer edits raw samples.
         inkCurveFitted_ = true;
         InvalidateAll();
     };
@@ -1679,6 +1673,7 @@ void DocView::RecognizeInkShape() {
             shape.b = { bx, by };
             Ink().shapes.push_back(shape);
             inkCurrent_.points.clear();
+    inkCurrent_.ResetInkFit();
             inkDrawing_ = false;
             inkFreehandActive_ = false;
             inkShapeDrawing_ = false;
@@ -1706,6 +1701,7 @@ void DocView::RecognizeInkShape() {
         shape.b = { bx, by };
         Ink().shapes.push_back(shape);
         inkCurrent_.points.clear();
+    inkCurrent_.ResetInkFit();
         inkDrawing_ = false;
         inkFreehandActive_ = false;
         inkShapeDrawing_ = false;
@@ -1767,6 +1763,7 @@ void DocView::InkClear() {
     pdfHighlighting_ = false;
     inkSelection_.clear();
     inkCurrent_.points.clear();
+    inkCurrent_.ResetInkFit();
     inkCurrentShape_ = InkShape{};
     inkShapeDrawing_ = false;
     inkDrawing_ = false;
@@ -1781,8 +1778,10 @@ void DocView::InkScaleForZoom(float factor) {
     if (std::abs(factor - 1.0f) < 0.001f) return;
     auto scalePoint = [factor](InkPoint& p) { p.x *= factor; p.y *= factor; };
     auto scaleStrokes = [&](std::vector<InkStroke>& strokes) {
-        for (auto& s : strokes)
+        for (auto& s : strokes) {
             for (auto& p : s.points) scalePoint(p);
+            for (auto& p : s.inkFitPoints) scalePoint(p);
+        }
     };
     auto scaleShapes = [&](std::vector<InkShape>& shapes) {
         for (auto& s : shapes) { scalePoint(s.a); scalePoint(s.b); }
@@ -1823,7 +1822,7 @@ void DocView::SelectInkColor(int index) {
     InvalidateAll();
 }
 
-void DocView::InkDrawStroke(Canvas& c, const InkStroke& stroke) {
+void DocView::InkDrawStroke(Canvas& c, InkStroke& stroke) {
     if (stroke.points.empty()) return;
     Color color = stroke.color;
     float width = std::max(1.0f, stroke.width);
@@ -1840,8 +1839,44 @@ void DocView::InkDrawStroke(Canvas& c, const InkStroke& stroke) {
         InkContentToScreen(point.x, point.y, x, y);
         points.push_back(D2D1::Point2F(x, y));
     }
-    // Mouse messages are sparse during fast strokes. Draw a Catmull-Rom
-    // interpolation instead of connecting samples with visible straight lines.
+    if (points.size() == 1) {
+        c.DrawStrokePath(points.data(), points.size(), color, width);
+        return;
+    }
+    // Prefer the Windows Ink Bezier approximation. It is cached on the stroke
+    // and refreshed only when the source sample count changes (e.g. while the
+    // stroke is still being drawn or after Shift collapses it to a line).
+    if (!stroke.inkFitReady || stroke.inkFitSourceCount != stroke.points.size() ||
+        stroke.inkFitPoints.size() < 4) {
+        std::vector<inkfit::Point> source;
+        source.reserve(stroke.points.size());
+        for (auto& p : stroke.points) source.push_back({ p.x, p.y });
+        std::vector<inkfit::Point> fitted;
+        if (inkfit::FitCubicChain(source, fitted) && fitted.size() >= 4) {
+            stroke.inkFitPoints.clear();
+            stroke.inkFitPoints.reserve(fitted.size());
+            for (auto& p : fitted) stroke.inkFitPoints.push_back({ p.x, p.y });
+            stroke.inkFitSourceCount = stroke.points.size();
+            stroke.inkFitReady = true;
+        } else {
+            stroke.inkFitPoints.clear();
+            stroke.inkFitSourceCount = 0;
+            stroke.inkFitReady = false;
+        }
+    }
+    if (stroke.inkFitReady && stroke.inkFitPoints.size() >= 4) {
+        std::vector<D2D1_POINT_2F> control;
+        control.reserve(stroke.inkFitPoints.size());
+        for (auto& point : stroke.inkFitPoints) {
+            float x = 0, y = 0;
+            InkContentToScreen(point.x, point.y, x, y);
+            control.push_back(D2D1::Point2F(x, y));
+        }
+        c.DrawStrokeCurve(control.data(), control.size(), color, width);
+        return;
+    }
+    // Fallback when the Ink component is unavailable (e.g. Wine): draw the
+    // Catmull-Rom interpolation of the raw samples as before.
     if (points.size() > 2) {
         std::vector<D2D1_POINT_2F> smooth;
         smooth.reserve(points.size() * 4);
@@ -2836,6 +2871,7 @@ void DocView::InkMove(float x, float y) {
         }
         if (!inkDrawing_) {
             inkCurrent_.points.clear();
+    inkCurrent_.ResetInkFit();
             inkCurrent_.points.push_back({ cx, cy });
             inkDrawing_ = true;
             if (inkTool_ == INK_TOOL_PEN) ScheduleInkAutoShape();

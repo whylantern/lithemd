@@ -2,6 +2,7 @@
 #include "common.h"
 #include "render.h"
 #include "view.h"
+#include "platform/win32/ink_fit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +19,43 @@ constexpr wchar_t kToolbarClass[] = L"LitheMdInkOverlayToolbar";
 constexpr wchar_t kSizePopupClass[] = L"LitheMdInkSizePopup";
 constexpr wchar_t kSelBarClass[] = L"LitheMdInkSelectionBar";
 constexpr UINT WM_FS_EXIT = WM_APP + 70;
+
+bool FitStrokePoints(const std::vector<InkPoint>& pts, std::vector<inkfit::Point>& fitted) {
+    if (pts.size() < 2) return false;
+    std::vector<inkfit::Point> source;
+    source.reserve(pts.size());
+    for (const InkPoint& p : pts) source.push_back({ p.x, p.y });
+    if (!inkfit::FitCubicChain(source, fitted)) return false;
+    if (fitted.size() < 4 || (fitted.size() - 1) % 3 != 0) return false;
+    return true;
+}
+
+void AddStrokeFigure(ID2D1GeometrySink* sink, const std::vector<InkPoint>& pts,
+                     const std::vector<inkfit::Point>* fitted) {
+    if (fitted) {
+        sink->BeginFigure(D2D1::Point2F((*fitted)[0].x, (*fitted)[0].y),
+                          D2D1_FIGURE_BEGIN_FILLED);
+        for (size_t i = 0; i + 3 < fitted->size(); i += 3) {
+            sink->AddBezier(D2D1::BezierSegment(
+                D2D1::Point2F((*fitted)[i + 1].x, (*fitted)[i + 1].y),
+                D2D1::Point2F((*fitted)[i + 2].x, (*fitted)[i + 2].y),
+                D2D1::Point2F((*fitted)[i + 3].x, (*fitted)[i + 3].y)));
+        }
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        return;
+    }
+    sink->BeginFigure(D2D1::Point2F(pts[0].x, pts[0].y), D2D1_FIGURE_BEGIN_FILLED);
+    if (pts.size() > 2) {
+        std::vector<D2D1_POINT_2F> line;
+        line.reserve(pts.size() - 1);
+        for (size_t i = 1; i < pts.size(); i++)
+            line.push_back(D2D1::Point2F(pts[i].x, pts[i].y));
+        sink->AddLines(line.data(), (UINT32)line.size());
+    } else {
+        sink->AddLine(D2D1::Point2F(pts[1].x, pts[1].y));
+    }
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+}
 
 enum : int {
     FS_MOUSE = 1,
@@ -214,12 +252,22 @@ struct FullscreenInkOverlay::Impl {
             e.minX = e.minY = e.maxX = e.maxY = 0;
             return;
         }
+        std::vector<inkfit::Point> fitted;
+        bool hasFit = FitStrokePoints(e.ink.points, fitted);
         float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
         for (auto& p : e.ink.points) {
             minX = std::min(minX, p.x);
             minY = std::min(minY, p.y);
             maxX = std::max(maxX, p.x);
             maxY = std::max(maxY, p.y);
+        }
+        if (hasFit) {
+            for (auto& p : fitted) {
+                minX = std::min(minX, p.x);
+                minY = std::min(minY, p.y);
+                maxX = std::max(maxX, p.x);
+                maxY = std::max(maxY, p.y);
+            }
         }
         float pad = e.ink.width * 2.0f + 4.0f;
         e.minX = minX - pad; e.minY = minY - pad;
@@ -229,18 +277,7 @@ struct FullscreenInkOverlay::Impl {
         if (FAILED(Engine::Instance().D2D()->CreatePathGeometry(&geo)) || !geo) return;
         ComPtr<ID2D1GeometrySink> sink;
         if (FAILED(geo->Open(&sink)) || !sink) return;
-        sink->BeginFigure(D2D1::Point2F(e.ink.points[0].x, e.ink.points[0].y),
-                          D2D1_FIGURE_BEGIN_FILLED);
-        if (e.ink.points.size() > 2) {
-            std::vector<D2D1_POINT_2F> pts;
-            pts.reserve(e.ink.points.size() - 1);
-            for (size_t i = 1; i < e.ink.points.size(); i++)
-                pts.push_back(D2D1::Point2F(e.ink.points[i].x, e.ink.points[i].y));
-            sink->AddLines(pts.data(), (UINT32)pts.size());
-        } else {
-            sink->AddLine(D2D1::Point2F(e.ink.points[1].x, e.ink.points[1].y));
-        }
-        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        AddStrokeFigure(sink.Get(), e.ink.points, hasFit ? &fitted : nullptr);
         sink->Close();
         e.geo = geo;
     }
@@ -256,14 +293,9 @@ struct FullscreenInkOverlay::Impl {
         if (FAILED(Engine::Instance().D2D()->CreatePathGeometry(&geo)) || !geo) return;
         ComPtr<ID2D1GeometrySink> sink;
         if (FAILED(geo->Open(&sink)) || !sink) return;
-        sink->BeginFigure(D2D1::Point2F(current_.points[0].x, current_.points[0].y),
-                          D2D1_FIGURE_BEGIN_FILLED);
-        std::vector<D2D1_POINT_2F> pts;
-        pts.reserve(current_.points.size() - 1);
-        for (size_t i = 1; i < current_.points.size(); i++)
-            pts.push_back(D2D1::Point2F(current_.points[i].x, current_.points[i].y));
-        sink->AddLines(pts.data(), (UINT32)pts.size());
-        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        std::vector<inkfit::Point> fitted;
+        bool hasFit = FitStrokePoints(current_.points, fitted);
+        AddStrokeFigure(sink.Get(), current_.points, hasFit ? &fitted : nullptr);
         sink->Close();
         currentGeo_ = geo;
     }
