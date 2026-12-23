@@ -16,7 +16,12 @@ std::vector<std::pair<std::wstring, std::wstring>> g_pairs;
 const std::map<std::wstring, std::wstring>& EnglishMap() {
     static const std::map<std::wstring, std::wstring> map = {
         { L"打开", L"Open" }, { L"刷新", L"Refresh" }, { L"保存", L"Save" },
-        { L"查找", L"Search" }, { L"适宽", L"Fit width" }, { L"双页", L"Two pages" },
+        { L"查找", L"Search" }, { L"适宽", L"Fit width" }, { L"适高", L"Fit height" },
+        { L"整页", L"Whole page" }, { L"视图", L"View" }, { L"双页", L"Two pages" },
+        { L"适合宽度", L"Fit width" }, { L"适合高度", L"Fit height" },
+        { L"适合整页", L"Whole page" }, { L"视图预设", L"View preset" },
+        { L"下一个标签", L"Next tab" }, { L"上一个标签", L"Previous tab" },
+        { L"聚焦工具栏", L"Focus toolbar" },
         { L"跳转页码", L"Go to page" }, { L"输入页码", L"Enter page number" },
         { L"页码超出范围", L"Page number is out of range" },
         { L"无结果", L"No results" },

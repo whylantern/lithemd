@@ -86,7 +86,13 @@ enum : int {
     CMD_FIND_PREV,
     CMD_GOTO_PAGE,
     CMD_FIT_WIDTH,
+    CMD_FIT_HEIGHT,
+    CMD_FIT_PAGE,
+    CMD_VIEW_MENU,
     CMD_TWO_PAGE,
+    CMD_NEXT_TAB,
+    CMD_PREV_TAB,
+    CMD_FOCUS_TOOLBAR,
     CMD_EXPORT,
     CMD_OPEN_FOLDER,
     CMD_PATH,
@@ -159,6 +165,8 @@ const std::vector<ShortcutCommandDef>& ShortcutCommands() {
         { L"present", L"演示模式", CMD_PRESENT, false, { { 0, VK_F11 } } },
         { L"reload", L"刷新", CMD_RELOAD, false, { { 0, VK_F5 }, { ShortcutCtrl, 'R' } } },
         { L"closetab", L"关闭标签", CMD_CLOSE_TAB, false, { { ShortcutCtrl, 'W' } } },
+        { L"nexttab", L"下一个标签", CMD_NEXT_TAB, false, { { ShortcutCtrl, VK_TAB }, { ShortcutCtrl, VK_NEXT } } },
+        { L"prevtab", L"上一个标签", CMD_PREV_TAB, false, { { ShortcutCtrl | ShortcutShift, VK_TAB }, { ShortcutCtrl, VK_PRIOR } } },
         { L"undo", L"撤销画笔", CMD_UNDO_INK, false, { { ShortcutCtrl, 'Z' } } },
         { L"redo", L"重做画笔", CMD_REDO_INK, false, { { ShortcutCtrl, 'Y' } } },
         { L"preview", L"预览", CMD_PREVIEW, false, { { ShortcutCtrl, '1' } } },
@@ -181,6 +189,11 @@ const std::vector<ShortcutCommandDef>& ShortcutCommands() {
         { L"findnext", L"下一个匹配", CMD_FIND_NEXT, false, { { 0, VK_F3 } } },
         { L"findprev", L"上一个匹配", CMD_FIND_PREV, false, { { ShortcutShift, VK_F3 } } },
         { L"gotopage", L"跳转页码", CMD_GOTO_PAGE, false, { } },
+        { L"fitwidth", L"适合宽度", CMD_FIT_WIDTH, false, { } },
+        { L"fitheight", L"适合高度", CMD_FIT_HEIGHT, false, { } },
+        { L"fitpage", L"适合整页", CMD_FIT_PAGE, false, { } },
+        { L"viewmenu", L"视图预设", CMD_VIEW_MENU, false, { } },
+        { L"toolbar", L"聚焦工具栏", CMD_FOCUS_TOOLBAR, false, { { 0, VK_F6 } } },
         { L"export", L"导出图片", CMD_EXPORT, false, { { ShortcutCtrl | ShortcutShift, 'E' } } },
         { L"copy", L"复制", CMD_COPY, true, { { ShortcutCtrl, 'C' } } },
         { L"scrollup", L"向上滚动", CMD_SCROLL_UP, true, { { 0, VK_UP } } },
@@ -3142,6 +3155,91 @@ private:
         }
     }
 
+    void MoveToolbarFocus(int dir, bool absolute = false, bool toEnd = false) {
+        if (buttons_.empty()) {
+            UINT dpi = GetDpiForWindow(hwnd_);
+            float scale = dpi ? dpi / 96.0f : 1.0f;
+            RECT client{};
+            GetClientRect(hwnd_, &client);
+            BuildButtons(client.right / scale);
+        }
+        std::vector<int> order;
+        for (auto& b : buttons_) {
+            if (b.enabled) order.push_back(b.cmd);
+        }
+        if (order.empty()) { toolbarFocusCmd_ = 0; return; }
+        if (absolute) {
+            toolbarFocusCmd_ = toEnd ? order.back() : order.front();
+            InvalidateChrome();
+            return;
+        }
+        int current = -1;
+        for (int i = 0; i < (int)order.size(); i++) {
+            if (order[(size_t)i] == toolbarFocusCmd_) { current = i; break; }
+        }
+        if (current < 0) current = dir > 0 ? 0 : (int)order.size() - 1;
+        else current = (current + dir + (int)order.size()) % (int)order.size();
+        toolbarFocusCmd_ = order[(size_t)current];
+        InvalidateChrome();
+    }
+
+    void EnterToolbarFocus() {
+        UINT dpi = GetDpiForWindow(hwnd_);
+        float scale = dpi ? dpi / 96.0f : 1.0f;
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        BuildButtons(client.right / scale);
+        toolbarFocusActive_ = true;
+        toolbarFocusCmd_ = 0;
+        MoveToolbarFocus(1);
+        SetFocus(hwnd_);
+        InvalidateChrome();
+    }
+
+    void ExitToolbarFocus() {
+        if (!toolbarFocusActive_) return;
+        toolbarFocusActive_ = false;
+        toolbarFocusCmd_ = 0;
+        InvalidateChrome();
+        if (DocView* v = ActiveView()) v->FocusView();
+        else if (home_) home_->FocusView();
+    }
+
+    void ToggleToolbarFocus() {
+        if (toolbarFocusActive_) ExitToolbarFocus();
+        else EnterToolbarFocus();
+    }
+
+    bool HandleToolbarFocusKey(UINT vk, UINT mods) {
+        if (!toolbarFocusActive_) return false;
+        if (vk == VK_ESCAPE || vk == VK_F6) {
+            ExitToolbarFocus();
+            return true;
+        }
+        if (mods == 0) {
+            if (vk == VK_LEFT || vk == VK_UP) { MoveToolbarFocus(-1); return true; }
+            if (vk == VK_RIGHT || vk == VK_DOWN) { MoveToolbarFocus(1); return true; }
+            if (vk == VK_TAB) { MoveToolbarFocus(1); return true; }
+            if (vk == VK_HOME) { MoveToolbarFocus(1, true, false); return true; }
+            if (vk == VK_END) { MoveToolbarFocus(1, true, true); return true; }
+            if (vk == VK_RETURN || vk == VK_SPACE) {
+                int cmd = toolbarFocusCmd_;
+                if (cmd > 0) {
+                    Command(cmd);
+                    if (toolbarFocusActive_) {
+                        SetFocus(hwnd_);
+                        MoveToolbarFocus(0);
+                    }
+                }
+                return true;
+            }
+        } else if (mods == ShortcutShift && vk == VK_TAB) {
+            MoveToolbarFocus(-1);
+            return true;
+        }
+        return false;
+    }
+
     bool HandleShortcutMessage(const MSG& msg) {
         if (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN) return false;
         if (msg.hwnd != hwnd_ && !IsChild(hwnd_, msg.hwnd)) return false;
@@ -3155,6 +3253,7 @@ private:
         if (GetKeyState(VK_CONTROL) & 0x8000) mods |= ShortcutCtrl;
         if (GetKeyState(VK_MENU) & 0x8000) mods |= ShortcutAlt;
         if (GetKeyState(VK_SHIFT) & 0x8000) mods |= ShortcutShift;
+        if (toolbarFocusActive_ && msg.hwnd == hwnd_ && HandleToolbarFocusKey(vk, mods)) return true;
         for (auto& binding : shortcuts_) {
             if (binding.key.mods != mods || binding.key.vk != vk) continue;
             if (msg.lParam & 0x40000000) {
@@ -3399,15 +3498,39 @@ private:
             break;
         case CMD_FIT_WIDTH:
             if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
-                v->SetPageFitWidth(!v->PageFitWidth());
+                v->SetPageFit(v->PageFitWidth() ? DocView::PageFitMode::Free : DocView::PageFitMode::Width);
                 InvalidateChrome();
             }
+            break;
+        case CMD_FIT_HEIGHT:
+            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+                v->SetPageFit(v->PageFitHeight() ? DocView::PageFitMode::Free : DocView::PageFitMode::Height);
+                InvalidateChrome();
+            }
+            break;
+        case CMD_FIT_PAGE:
+            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+                v->SetPageFit(v->PageFitWholePage() ? DocView::PageFitMode::Free : DocView::PageFitMode::Page);
+                InvalidateChrome();
+            }
+            break;
+        case CMD_VIEW_MENU:
+            ShowViewPresetMenu();
             break;
         case CMD_TWO_PAGE:
             if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
                 v->SetTwoPage(!v->TwoPage());
                 InvalidateChrome();
             }
+            break;
+        case CMD_NEXT_TAB:
+            NextTab(1);
+            break;
+        case CMD_PREV_TAB:
+            NextTab(-1);
+            break;
+        case CMD_FOCUS_TOOLBAR:
+            ToggleToolbarFocus();
             break;
         case CMD_EXPORT: {
             DocView* v = ActiveView();
@@ -3509,6 +3632,15 @@ private:
         for (auto& tab : tabs_) RememberReadingPosition(tab.view.get(), tab.path);
     }
 
+    void NextTab(int dir) {
+        if (tabs_.empty()) return;
+        int count = (int)tabs_.size();
+        int next = 0;
+        if (active_ < 0) next = dir > 0 ? 0 : count - 1;
+        else next = (active_ + dir + count) % count;
+        SwitchTab(next);
+    }
+
     void SwitchTab(int index) {
         if (index < -1 || index >= (int)tabs_.size()) return;
         if (index == active_) {
@@ -3526,6 +3658,8 @@ private:
             }
         }
         active_ = index;
+        toolbarFocusActive_ = false;
+        toolbarFocusCmd_ = 0;
         EnsureActiveTabVisible();
         LayoutChildren();
         UpdateTitle();
@@ -4048,6 +4182,41 @@ private:
         // must return the reader to an explicit percentage.
         ForEachView([z](DocView* v) { v->SetZoom(z); });
         InvalidateChrome();
+    }
+
+    void ShowViewPresetMenu() {
+        DocView* v = ActiveView();
+        if (!v || !v->SupportsPagedReading()) return;
+        UpdateUiTargets();
+        RECT anchor{};
+        bool found = false;
+        UINT dpi = GetDpiForWindow(hwnd_);
+        float scale = dpi ? dpi / 96.0f : 1.0f;
+        POINT origin{ 0, 0 };
+        ClientToScreen(hwnd_, &origin);
+        for (auto& b : buttons_) {
+            if (b.cmd != CMD_VIEW_MENU) continue;
+            anchor.left = origin.x + (LONG)std::lround(b.rect.x * scale);
+            anchor.top = origin.y + (LONG)std::lround(b.rect.y * scale);
+            anchor.right = origin.x + (LONG)std::lround((b.rect.x + b.rect.w) * scale);
+            anchor.bottom = origin.y + (LONG)std::lround((b.rect.y + b.rect.h) * scale);
+            found = true;
+            break;
+        }
+        if (!found) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            anchor = { pt.x - 8, pt.y - 8, pt.x + 8, pt.y + 8 };
+        }
+        auto label = [&](const wchar_t* text, bool selected) {
+            return std::wstring(selected ? L"✓ " : L"   ") + TranslateUi(text);
+        };
+        std::vector<lithemd::ui::FlyoutItem> items;
+        items.push_back({ CMD_FIT_WIDTH, label(L"适合宽度", v->PageFitWidth()), true });
+        items.push_back({ CMD_FIT_HEIGHT, label(L"适合高度", v->PageFitHeight()), true });
+        items.push_back({ CMD_FIT_PAGE, label(L"适合整页", v->PageFitWholePage()), true });
+        int command = lithemd::ui::ShowFlyout(hwnd_, settings_.theme, anchor, items);
+        if (command > 0) Command(command);
     }
 
     void ShowOpenMenu() {
@@ -4574,6 +4743,8 @@ private:
                     s += L"  ·  第 " + std::to_wstring(page) + L" / " +
                          std::to_wstring(view->PageCount()) + L" 页";
                 if (view->PageFitWidth()) s += L"  ·  适合宽度";
+                else if (view->PageFitHeight()) s += L"  ·  适合高度";
+                else if (view->PageFitWholePage()) s += L"  ·  整页";
                 if (view->TwoPage()) s += L"  ·  双页";
             }
             if (view->InkMode()) s += L"  ·  画笔注释";
@@ -4609,7 +4780,8 @@ private:
 
         std::vector<HeaderBtn> right;
         auto addRight = [&](int cmd, float w, std::wstring text, std::wstring glyph = L"",
-                            bool active = false, bool enabled = true, int priority = 50) {
+                            bool active = false, bool enabled = true, int priority = 50,
+                            bool dropdown = false) {
             HeaderBtn b;
             b.cmd = cmd;
             b.rect = { 0, y, w, h };
@@ -4618,6 +4790,7 @@ private:
             b.active = active;
             b.enabled = enabled;
             b.priority = priority;
+            b.dropdown = dropdown;
             right.push_back(std::move(b));
         };
         DocView* view = ActiveView();
@@ -4647,7 +4820,12 @@ private:
                                     L" / " + std::to_wstring(total) + TranslateUi(L" 页");
             addRight(CMD_FIND, 68, L"查找", L"\uE721", view->FindVisible(), view->CanSearchText(), 68);
             addRight(CMD_GOTO_PAGE, 98, pageText, L"", false, true, 67);
-            addRight(CMD_FIT_WIDTH, 64, L"适宽", L"", view->PageFitWidth(), true, 66);
+            std::wstring fitLabel = L"视图";
+            if (view->PageFitWidth()) fitLabel = L"适宽";
+            else if (view->PageFitHeight()) fitLabel = L"适高";
+            else if (view->PageFitWholePage()) fitLabel = L"整页";
+            addRight(CMD_VIEW_MENU, 76, fitLabel, L"", view->PageFit() != DocView::PageFitMode::Free,
+                     true, 66, true);
             addRight(CMD_TWO_PAGE, 64, L"双页", L"", view->TwoPage(), true, 65);
         }
         addRight(CMD_ZOOM_OUT, 36, L"−", L"", false, true, 20);
@@ -4749,6 +4927,10 @@ private:
             float ax = b.rect.x + b.rect.w - aw - 11;
             float ay = b.rect.y + (b.rect.h - aw) * 0.5f;
             c.DrawIcon(L"\uE70D", ax, ay, aw, aw, 7.5f, fg);
+        }
+        if (toolbarFocusActive_ && b.cmd == toolbarFocusCmd_) {
+            c.StrokeRound(b.rect.x + 1.5f, b.rect.y + 1.5f, b.rect.w - 3.0f, b.rect.h - 3.0f,
+                          6, p.accent, 1.6f);
         }
     }
 
@@ -5180,6 +5362,8 @@ private:
     std::vector<TabHit> tabHits_;
     HWND tooltip_ = nullptr;
     std::vector<ActiveShortcut> shortcuts_;
+    bool toolbarFocusActive_ = false;
+    int toolbarFocusCmd_ = 0;
     int hoverCmd_ = 0;
     int hoverTab_ = -2;
     bool hoverTabClose_ = false;

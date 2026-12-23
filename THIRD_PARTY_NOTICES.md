@@ -8,6 +8,22 @@
 - 本仓库位置：`vendor/pdfium/pdfium.dll`、`vendor/pdfium/fpdfview.h`、`vendor/pdfium/LICENSE`
 - 版本：Chromium PDFium build 8152（来自 bblanchon/pdfium-binaries）
 
+## md4c
+
+- 项目：https://github.com/mity/md4c
+- 许可：MIT（见 `vendor/md4c/md4c-LICENSE.md`）
+- 用途：Markdown / GFM 块级、行内、表格、脚注、告警、上下标、高亮与 LaTeX 数学片段解析
+- 本仓库位置：`vendor/md4c/md4c.h`、`vendor/md4c/md4c.c`
+- 版本：v0.6.0
+
+## pugixml
+
+- 项目：https://github.com/zeux/pugixml
+- 许可：MIT（见 `vendor/pugixml/pugixml-LICENSE.md`）
+- 用途：DOCX / XLSX 的 OOXML XML 解析
+- 本仓库位置：`vendor/pugixml/pugixml.hpp`、`vendor/pugixml/pugiconfig.hpp`、`vendor/pugixml/pugixml.cpp`
+- 版本：v1.16
+
 ## miniz
 
 - 项目：https://github.com/richgel999/miniz

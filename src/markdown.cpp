@@ -1,9 +1,12 @@
 #include "markdown.h"
 #include "latex.h"
+#include "../vendor/md4c/md4c.h"
 #include <algorithm>
 #include <cwctype>
 #include <map>
 #include <set>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -137,7 +140,7 @@ std::wstring DecodeEntities(const std::wstring& s) {
                         (c >= L'a' && c <= L'f') ? c - L'a' + 10 :
                         (c >= L'A' && c <= L'F') ? c - L'A' + 10 : -1;
                 if (d < 0) { v = 0; break; }
-                v = v * (hex ? 16 : 10) + d;
+                v = v * (hex ? 16 : 10) + (unsigned)d;
             }
             if (v > 0 && v <= 0x10FFFF) {
                 if (v <= 0xFFFF) out += (wchar_t)v;
@@ -161,8 +164,6 @@ std::wstring DecodeEntities(const std::wstring& s) {
     }
     return out;
 }
-
-bool IsAlnum(wchar_t c) { return iswalnum(c) != 0; }
 
 void AddRun(std::vector<Inline>& out, Inline run) {
     if (run.text.empty() && !run.math) return;
@@ -191,498 +192,107 @@ std::wstring StripHtmlTag(const std::wstring& tag) {
     return L"";
 }
 
-struct InlineParser {
-    const MarkdownContext& ctx;
-    const std::map<std::wstring, std::wstring>* refs;
-
-    InlineParser(const MarkdownContext& c, const std::map<std::wstring, std::wstring>* r)
-        : ctx(c), refs(r) {}
-
-    std::vector<Inline> Parse(const std::wstring& s, int from, int to,
-                              bool bold = false, bool italic = false, bool strike = false,
-                              bool link = false, const std::wstring& url = L"") {
-        std::vector<Inline> out;
-        std::wstring buf;
-        auto flush = [&]() {
-            if (!buf.empty()) {
-                Inline r;
-                r.text = std::move(buf);
-                buf.clear();
-                r.bold = bold; r.italic = italic; r.strike = strike; r.link = link; r.url = url;
-                AddRun(out, std::move(r));
-            }
-        };
-        int i = from;
-        while (i < to) {
-            wchar_t c = s[(size_t)i];
-            if (c == L'\\' && i + 1 < to) {
-                wchar_t n = s[(size_t)i + 1];
-                if (n == L'(' || n == L'[') {
-                    wchar_t closeChar = n == L'(' ? L')' : L']';
-                    size_t close = s.find(std::wstring(L"\\") + closeChar, (size_t)i + 2);
-                    if (close != std::wstring::npos && (int)close < to) {
-                        std::wstring tex = s.substr((size_t)i + 2, close - (size_t)i - 2);
-                        auto node = ParseMath(tex, closeChar == L']');
-                        if (node) {
-                            flush();
-                            Inline r;
-                            r.math = node;
-                            AddRun(out, std::move(r));
-                            i = (int)close + 2;
-                            continue;
-                        }
-                    }
-                }
-                if (n == L'\n') { flush(); buf += L"\n"; i += 2; continue; }
-                buf += n;
-                i += 2;
-                continue;
-            }
-            if (c == L'\n') {
-                size_t spaces = 0;
-                while (spaces < buf.size() && buf[buf.size() - 1 - spaces] == L' ') spaces++;
-                bool hard = spaces >= 2 || (i > 0 && s[(size_t)i - 1] == L'\\');
-                if (hard) {
-                    while (!buf.empty() && buf.back() == L' ') buf.pop_back();
-                    buf += L"\n";
-                } else {
-                    while (!buf.empty() && buf.back() == L' ') buf.pop_back();
-                    buf += L' ';
-                }
-                i++;
-                continue;
-            }
-            if (c == L'`') {
-                int n = 0;
-                while (i + n < to && s[(size_t)i + n] == L'`') n++;
-                std::wstring fence((size_t)n, L'`');
-                size_t close = s.find(fence, (size_t)i + n);
-                if (close != std::wstring::npos && (int)close < to) {
-                    flush();
-                    Inline r;
-                    r.text = TrimCodeSpan(s.substr((size_t)i + n, close - (size_t)i - n));
-                    r.code = true;
-                    r.role = InlineRole::CodeString;
-                    AddRun(out, std::move(r));
-                    i = (int)close + n;
-                    continue;
-                }
-            }
-            if (c == L'!' && i + 1 < to && s[(size_t)i + 1] == L'[') {
-                int closeBracket = -1;
-                for (int k = i + 2, depth = 1; k < to; k++) {
-                    if (s[(size_t)k] == L'[') depth++;
-                    else if (s[(size_t)k] == L']') { depth--; if (depth == 0) { closeBracket = k; break; } }
-                }
-                if (closeBracket > 0 && closeBracket + 1 < to && s[(size_t)closeBracket + 1] == L'(') {
-                    int closeParen = -1;
-                    for (int k = closeBracket + 2, depth = 1; k < to; k++) {
-                        if (s[(size_t)k] == L'(') depth++;
-                        else if (s[(size_t)k] == L')') { depth--; if (depth == 0) { closeParen = k; break; } }
-                    }
-                    if (closeParen > 0) {
-                        flush();
-                        Inline r;
-                        r.text = L"🖼 " + s.substr((size_t)i + 2, (size_t)closeBracket - i - 2);
-                        r.role = InlineRole::Muted;
-                        r.italic = true;
-                        AddRun(out, std::move(r));
-                        i = closeParen + 1;
+std::wstring ExpandEmoji(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == L':' && i + 1 < s.size()) {
+            size_t close = s.find(L':', i + 1);
+            if (close != std::wstring::npos && close > i + 1 && close - i <= 34) {
+                std::wstring name = s.substr(i + 1, close - i - 1);
+                bool valid = !name.empty();
+                for (wchar_t x : name)
+                    if (!iswalnum(x) && x != L'_' && x != L'+' && x != L'-') { valid = false; break; }
+                if (valid) {
+                    std::wstring emoji = EmojiFor(name);
+                    if (!emoji.empty()) {
+                        out += emoji;
+                        i = close + 1;
                         continue;
                     }
                 }
             }
-            if (c == L'[') {
-                int closeBracket = -1;
-                for (int k = i + 1, depth = 1; k < to; k++) {
-                    if (s[(size_t)k] == L'[') depth++;
-                    else if (s[(size_t)k] == L']') { depth--; if (depth == 0) { closeBracket = k; break; } }
-                }
-                if (closeBracket > 0) {
-                    std::wstring label = s.substr((size_t)i + 1, (size_t)closeBracket - i - 1);
-                    std::wstring target;
-                    int next = closeBracket + 1;
-                    if (next < to && s[(size_t)next] == L'(') {
-                        int closeParen = -1;
-                        for (int k = next + 1, depth = 1; k < to; k++) {
-                            if (s[(size_t)k] == L'(') depth++;
-                            else if (s[(size_t)k] == L')') { depth--; if (depth == 0) { closeParen = k; break; } }
-                        }
-                        if (closeParen > 0) {
-                            std::wstring inside = Trim(s.substr((size_t)next + 1, (size_t)closeParen - next - 1));
-                            size_t sp = inside.find_first_of(L" \t");
-                            target = sp == std::wstring::npos ? inside : inside.substr(0, sp);
-                            if (!target.empty() && (target.front() == L'<' && target.back() == L'>'))
-                                target = target.substr(1, target.size() - 2);
-                            next = closeParen + 1;
-                        }
-                    } else if (next < to && s[(size_t)next] == L'[') {
-                        int close2 = (int)s.find(L']', (size_t)next + 1);
-                        if (close2 > 0 && close2 < to) {
-                            std::wstring id = s.substr((size_t)next + 1, (size_t)close2 - next - 1);
-                            if (id.empty()) id = label;
-                            if (refs) {
-                                auto it = refs->find(ToLower(Trim(id)));
-                                if (it != refs->end()) target = it->second;
-                            }
-                            next = close2 + 1;
-                        }
-                    } else if (refs) {
-                        auto it = refs->find(ToLower(Trim(label)));
-                        if (it != refs->end()) {
-                            target = it->second;
-                            next = closeBracket + 1;
-                        }
-                    }
-                    if (!target.empty()) {
-                        flush();
-                        std::vector<Inline> inner = Parse(s, i + 1, closeBracket, bold, italic, strike,
-                                                          true, UnescapeUrl(target));
-                        out.insert(out.end(), inner.begin(), inner.end());
-                        i = next;
-                        continue;
-                    }
-                }
-            }
-            if ((c == L'^' || c == L'~') && i + 1 < to && s[(size_t)i + 1] != c) {
-                size_t close = s.find(c, (size_t)i + 1);
-                if (close != std::wstring::npos && (int)close < to && close > (size_t)i + 1 &&
-                    close - (size_t)i <= 42) {
-                    std::wstring inner = s.substr((size_t)i + 1, close - (size_t)i - 1);
-                    bool simple = inner.find(L'\n') == std::wstring::npos;
-                    for (wchar_t x : inner)
-                        if (x == L'*' || x == L'_' || x == L'`' || x == L'[' || x == L'$') {
-                            simple = false;
-                            break;
-                        }
-                    if (simple) {
-                        buf += ScriptText(inner, c == L'^');
-                        i = (int)close + 1;
-                        continue;
-                    }
-                }
-            }
-            if (c == L'=' && i + 1 < to && s[(size_t)i + 1] == L'=') {
-                size_t close = s.find(L"==", (size_t)i + 2);
-                if (close != std::wstring::npos && (int)close < to && close > (size_t)i + 2) {
-                    flush();
-                    std::vector<Inline> inner = Parse(s, i + 2, (int)close, bold, italic, strike, link, url);
-                    for (auto& r : inner) r.highlight = true;
-                    out.insert(out.end(), inner.begin(), inner.end());
-                    i = (int)close + 2;
-                    continue;
-                }
-            }
-            if (c == L':' && i + 1 < to) {
-                size_t close = s.find(L':', (size_t)i + 1);
-                if (close != std::wstring::npos && close > (size_t)i + 1 && close - (size_t)i <= 34) {
-                    std::wstring name = s.substr((size_t)i + 1, close - (size_t)i - 1);
-                    bool valid = !name.empty();
-                    for (wchar_t x : name)
-                        if (!iswalnum(x) && x != L'_' && x != L'+' && x != L'-') { valid = false; break; }
-                    if (valid) {
-                        std::wstring emoji = EmojiFor(name);
-                        if (!emoji.empty()) {
-                            buf += emoji;
-                            i = (int)close + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-            if ((c == L'*' || c == L'_' || c == L'~') && i + 1 < to) {
-                bool doubleDelim = s[(size_t)i + 1] == c;
-                if (c == L'_' && i > 0 && i + 1 < to && IsAlnum(s[(size_t)i - 1]) && IsAlnum(s[(size_t)i + 1])) {
-                    buf += c; i++; continue;
-                }
-                int n = doubleDelim ? 2 : 1;
-                if (c == L'~' && !doubleDelim) { buf += c; i++; continue; }
-                size_t close = s.find(std::wstring((size_t)n, c), (size_t)i + n);
-                if (close != std::wstring::npos && (int)close + n <= to && close > (size_t)i + n) {
-                    flush();
-                    bool nb = bold || (doubleDelim && c != L'~');
-                    bool ni = italic || (!doubleDelim);
-                    bool ns = strike || (c == L'~');
-                    std::vector<Inline> inner = Parse(s, i + n, (int)close, nb, ni, ns, link, url);
-                    out.insert(out.end(), inner.begin(), inner.end());
-                    i = (int)close + n;
-                    continue;
-                }
-            }
-            if (c == L'$' && i + 1 < to) {
-                if (s[(size_t)i + 1] == L'$') {
-                    size_t close = s.find(L"$$", (size_t)i + 2);
-                    if (close != std::wstring::npos && (int)close < to) {
-                        auto node = ParseMath(s.substr((size_t)i + 2, close - (size_t)i - 2), true);
-                        if (node) {
-                            flush();
-                            Inline r;
-                            r.math = node;
-                            AddRun(out, std::move(r));
-                            i = (int)close + 2;
-                            continue;
-                        }
-                    }
-                } else {
-                    size_t close = s.find(L'$', (size_t)i + 1);
-                    if (close != std::wstring::npos && (int)close < to && close > (size_t)i + 1 &&
-                        !iswspace(s[close - 1])) {
-                        std::wstring tex = s.substr((size_t)i + 1, close - (size_t)i - 1);
-                        auto node = ParseMath(tex, false);
-                        if (node) {
-                            flush();
-                            Inline r;
-                            r.math = node;
-                            AddRun(out, std::move(r));
-                            i = (int)close + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-            if (c == L'<') {
-                size_t close = s.find(L'>', (size_t)i + 1);
-                if (close != std::wstring::npos && (int)close < to) {
-                    std::wstring inside = s.substr((size_t)i + 1, close - (size_t)i - 1);
-                    if (StartsWithI(inside, L"http://") || StartsWithI(inside, L"https://") ||
-                        StartsWithI(inside, L"mailto:")) {
-                        flush();
-                        Inline r;
-                        r.text = inside;
-                        r.link = true;
-                        r.url = inside;
-                        r.role = InlineRole::Accent;
-                        r.underline = true;
-                        AddRun(out, std::move(r));
-                        i = (int)close + 1;
-                        continue;
-                    }
-                    std::wstring br = StripHtmlTag(s.substr((size_t)i, close - (size_t)i + 1));
-                    if (!br.empty()) { flush(); buf += br; }
-                    i = (int)close + 1;
-                    continue;
-                }
-            }
-            if (c == L'&') {
-                size_t semi = s.find(L';', (size_t)i + 1);
-                if (semi != std::wstring::npos && semi - (size_t)i <= 12 && (int)semi < to) {
-                    std::wstring ent = s.substr((size_t)i, semi - (size_t)i + 1);
-                    std::wstring dec = DecodeEntities(ent);
-                    if (dec != ent) { buf += dec; i = (int)semi + 1; continue; }
-                }
-            }
-            if ((c == L'h' || c == L'H' || c == L'w' || c == L'W') &&
-                (i == 0 || !IsAlnum(s[(size_t)i - 1]))) {
-                std::wstring rest = s.substr((size_t)i, (size_t)std::min(to - i, 2048));
-                bool web = StartsWithI(rest, L"http://") || StartsWithI(rest, L"https://");
-                bool www = StartsWithI(rest, L"www.");
-                if (web || www) {
-                    size_t end = 0;
-                    while (end < rest.size() && !iswspace(rest[end]) && rest[end] != L')' &&
-                           rest[end] != L']' && rest[end] != L'<' && rest[end] != L'>' &&
-                           rest[end] != L'"' && rest[end] != L'\'') end++;
-                    while (end > 0 && (rest[end - 1] == L'.' || rest[end - 1] == L',' ||
-                                       rest[end - 1] == L';' || rest[end - 1] == L':' ||
-                                       rest[end - 1] == L'!' || rest[end - 1] == L'?')) end--;
-                    if (end > 4) {
-                        flush();
-                        Inline r;
-                        r.text = rest.substr(0, end);
-                        r.link = true;
-                        r.url = www ? L"http://" + r.text : r.text;
-                        r.role = InlineRole::Accent;
-                        r.underline = true;
-                        AddRun(out, std::move(r));
-                        i += (int)end;
-                        continue;
-                    }
-                }
-            }
-            buf += c;
-            i++;
         }
-        flush();
-        return out;
+        out += s[i++];
     }
-};
-
-bool IsBlank(const std::wstring& s) { return Trim(s).empty(); }
-
-bool IsFence(const std::wstring& line, std::wstring& info, wchar_t& fenceChar, int& fenceLen) {
-    std::wstring t = TrimLeft(line);
-    if (t.size() < 3) return false;
-    wchar_t c = t[0];
-    if (c != L'`' && c != L'~') return false;
-    int n = 0;
-    while (n < (int)t.size() && t[(size_t)n] == c) n++;
-    if (n < 3) return false;
-    fenceChar = c;
-    fenceLen = n;
-    info = Trim(t.substr((size_t)n));
-    return true;
+    return out;
 }
 
-bool IsAtxHeading(const std::wstring& line, int& level, std::wstring& text) {
+std::wstring PlainInlines(const std::vector<Inline>& inlines) {
+    std::wstring out;
+    for (auto& r : inlines) {
+        if (r.math) out += MathPlainText(*r.math);
+        else out += r.text;
+    }
+    return out;
+}
+
+std::wstring AttrText(const MD_ATTRIBUTE& attr) {
+    if (!attr.text || attr.size == 0) return L"";
+    return DecodeEntities(WideFromUtf8(std::string(attr.text, attr.size)));
+}
+
+// md4c supports $...$ and $$...$$ math spans. Preserve LitheMD's legacy
+// \(...\) and \[...\] delimiters by normalizing them outside code spans.
+std::wstring NormalizeMathDelimiters(const std::wstring& in) {
+    std::wstring out;
+    out.reserve(in.size());
+    bool inFence = false;
     size_t i = 0;
-    while (i < line.size() && i < 4 && line[i] == L' ') i++;
-    if (i > 3 || i >= line.size() || line[i] != L'#') return false;
-    int n = 0;
-    while (i < line.size() && line[i] == L'#') { n++; i++; }
-    if (n > 6) return false;
-    if (i < line.size() && line[i] != L' ' && line[i] != L'\t') return false;
-    while (i < line.size() && (line[i] == L' ' || line[i] == L'\t')) i++;
-    std::wstring t = TrimRight(line.substr(i));
-    while (!t.empty() && t.back() == L'#') {
-        t.pop_back();
-        if (!t.empty() && t.back() == L' ') { t.pop_back(); break; }
-    }
-    level = n;
-    text = TrimRight(t);
-    return true;
-}
-
-bool IsSetext(const std::wstring& line, int& level) {
-    std::wstring t = Trim(line);
-    if (t.size() < 2) return false;
-    wchar_t c = t[0];
-    if (c != L'=' && c != L'-') return false;
-    for (wchar_t x : t) if (x != c) return false;
-    level = c == L'=' ? 1 : 2;
-    return true;
-}
-
-bool IsHr(const std::wstring& line) {
-    std::wstring t = Trim(line);
-    if (t.size() < 3) return false;
-    wchar_t c = t[0];
-    if (c != L'-' && c != L'*' && c != L'_') return false;
-    int n = 0;
-    for (wchar_t x : t) {
-        if (x == c) n++;
-        else if (x != L' ' && x != L'\t') return false;
-    }
-    return n >= 3;
-}
-
-struct ListStart {
-    bool ok = false;
-    int indent = 0;
-    bool ordered = false;
-    int number = 0;
-    bool task = false;
-    bool checked = false;
-    std::wstring rest;
-};
-
-ListStart ParseListStart(const std::wstring& line) {
-    ListStart r;
-    size_t i = 0;
-    while (i < line.size() && (line[i] == L' ' || line[i] == L'\t')) i++;
-    if (i >= line.size()) return r;
-    int spaces = (int)i;
-    wchar_t c = line[i];
-    if (c == L'-' || c == L'+' || c == L'*') {
-        if (i + 1 < line.size() && (line[i + 1] == L' ' || line[i + 1] == L'\t')) {
-            r.ok = true;
-            r.indent = spaces / 2;
-            r.rest = TrimLeft(line.substr(i + 1));
+    while (i < in.size()) {
+        bool lineStart = (i == 0 || in[i - 1] == L'\n');
+        if (lineStart) {
+            size_t j = i;
+            while (j < in.size() && (in[j] == L' ' || in[j] == L'\t')) j++;
+            if (j + 2 < in.size() && (in[j] == L'`' || in[j] == L'~')) {
+                wchar_t fc = in[j];
+                size_t k = j;
+                while (k < in.size() && in[k] == fc) k++;
+                if (k - j >= 3) {
+                    inFence = (in[j] == fc) ? !inFence : inFence;
+                    // copy the rest of this line verbatim
+                    size_t e = in.find(L'\n', i);
+                    if (e == std::wstring::npos) e = in.size();
+                    out.append(in, i, e - i);
+                    i = e;
+                    continue;
+                }
+            }
         }
-    } else if (iswdigit(c)) {
-        size_t j = i;
-        long n = 0;
-        while (j < line.size() && iswdigit(line[j]) && j - i < 9) { n = n * 10 + (line[j] - L'0'); j++; }
-        if (j < line.size() && (line[j] == L'.' || line[j] == L')') &&
-            j + 1 < line.size() && (line[j + 1] == L' ' || line[j + 1] == L'\t')) {
-            r.ok = true;
-            r.ordered = true;
-            r.number = (int)n;
-            r.indent = spaces / 2;
-            r.rest = TrimLeft(line.substr(j + 1));
-        }
-    }
-    if (r.ok && r.rest.size() >= 4 && r.rest[0] == L'[' && r.rest[2] == L']' &&
-        (r.rest[3] == L' ' || r.rest[3] == L'\t')) {
-        if (r.rest[1] == L' ' || r.rest[1] == L'x' || r.rest[1] == L'X') {
-            r.task = true;
-            r.checked = (r.rest[1] == L'x' || r.rest[1] == L'X');
-            r.rest = TrimLeft(r.rest.substr(3));
-        }
-    }
-    return r;
-}
-
-bool IsTableSeparator(const std::wstring& line, std::vector<int>& aligns) {
-    std::wstring t = Trim(line);
-    if (t.find(L'-') == std::wstring::npos) return false;
-    std::vector<std::wstring> cells;
-    std::wstring cur;
-    bool esc = false;
-    for (wchar_t c : t) {
-        if (esc) { cur += c; esc = false; continue; }
-        if (c == L'\\') { esc = true; cur += c; continue; }
-        if (c == L'|') { cells.push_back(cur); cur.clear(); }
-        else cur += c;
-    }
-    cells.push_back(cur);
-    if (!cells.empty() && Trim(cells.front()).empty()) cells.erase(cells.begin());
-    if (!cells.empty() && Trim(cells.back()).empty()) cells.pop_back();
-    if (cells.empty()) return false;
-    aligns.clear();
-    for (auto& cellRaw : cells) {
-        std::wstring cell = Trim(cellRaw);
-        if (cell.empty()) return false;
-        bool left = !cell.empty() && cell.front() == L':';
-        bool right = !cell.empty() && cell.back() == L':';
-        std::wstring core = cell;
-        if (left) core = core.substr(1);
-        if (right && !core.empty()) core.pop_back();
-        if (core.size() < 3) return false;
-        for (wchar_t c : core) if (c != L'-') return false;
-        aligns.push_back(left && right ? 0 : (right ? 1 : (left ? -1 : 0)));
-    }
-    return true;
-}
-
-std::vector<std::wstring> SplitTableRow(const std::wstring& line) {
-    std::wstring t = Trim(line);
-    std::vector<std::wstring> cells;
-    std::wstring cur;
-    bool esc = false;
-    bool math = false;
-    bool code = false;
-    for (size_t i = 0; i < t.size(); i++) {
-        wchar_t c = t[i];
-        if (esc) {
-            if (c == L'|') cur += L'|';
-            else { cur += L'\\'; cur += c; }
-            // \(...\) and \[...\] protect any pipes inside the formula.
-            if (c == L'(' || c == L'[') math = true;
-            else if (c == L')' || c == L']') math = false;
-            esc = false;
+        if (inFence) {
+            out += in[i++];
             continue;
         }
-        if (c == L'\\') { esc = true; continue; }
-        if (c == L'$') { math = !math; cur += c; continue; }
-        if (c == L'`') { code = !code; cur += c; continue; }
-        if (c == L'|' && !math && !code) { cells.push_back(Trim(cur)); cur.clear(); }
-        else cur += c;
+        if (in[i] == L'`') {
+            size_t n = 0;
+            while (i + n < in.size() && in[i + n] == L'`') n++;
+            std::wstring fence(in.begin() + (std::ptrdiff_t)i, in.begin() + (std::ptrdiff_t)(i + n));
+            size_t close = in.find(fence, i + n);
+            size_t e = close == std::wstring::npos ? in.size() : close + n;
+            out.append(in, i, e - i);
+            i = e;
+            continue;
+        }
+        if (in[i] == L'\\' && i + 1 < in.size() && (in[i + 1] == L'(' || in[i + 1] == L'[')) {
+            wchar_t close = in[i + 1] == L'(' ? L')' : L']';
+            size_t j = i + 2;
+            bool found = false;
+            while (j + 1 < in.size()) {
+                if (in[j] == L'\\' && in[j + 1] == close) { found = true; break; }
+                j++;
+            }
+            if (found) {
+                bool display = close == L']';
+                out += display ? L"$$" : L"$";
+                out.append(in, i + 2, j - (i + 2));
+                out += display ? L"$$" : L"$";
+                i = j + 2;
+                continue;
+            }
+        }
+        out += in[i++];
     }
-    if (esc) cur += L'\\';
-    cells.push_back(Trim(cur));
-    if (!cells.empty() && cells.front().empty()) cells.erase(cells.begin());
-    if (!cells.empty() && cells.back().empty()) cells.pop_back();
-    return cells;
-}
-
-std::wstring ParseLinkTarget(const std::wstring& insideRaw) {
-    std::wstring inside = Trim(insideRaw);
-    if (!inside.empty() && inside.front() == L'<') {
-        size_t e = inside.find(L'>');
-        if (e != std::wstring::npos) return UnescapeUrl(inside.substr(1, e - 1));
-    }
-    size_t sp = inside.find_first_of(L" \t");
-    std::wstring target = sp == std::wstring::npos ? inside : inside.substr(0, sp);
-    return UnescapeUrl(target);
+    return out;
 }
 
 std::shared_ptr<ImageRef> MakeImage(const std::wstring& targetRaw, const std::wstring& alt,
@@ -694,9 +304,9 @@ std::shared_ptr<ImageRef> MakeImage(const std::wstring& targetRaw, const std::ws
     if (StartsWithI(target, L"data:")) {
         size_t comma = target.find(L',');
         if (comma == std::wstring::npos) return nullptr;
-        std::wstring header = target.substr(5, comma - 5);
+        std::wstring header = ToLower(target.substr(0, comma));
         size_t semi = header.find(L';');
-        img->mime = semi == std::wstring::npos ? header : header.substr(0, semi);
+        img->mime = semi == std::wstring::npos ? header.substr(5) : header.substr(5, semi - 5);
         std::wstring data = target.substr(comma + 1);
         if (header.find(L"base64") != std::wstring::npos) img->bytes = Base64DecodeBytes(data);
         else {
@@ -733,21 +343,6 @@ std::shared_ptr<ImageRef> MakeImage(const std::wstring& targetRaw, const std::ws
     return img;
 }
 
-bool StandaloneImage(const std::wstring& line, std::wstring& alt, std::wstring& target) {
-    std::wstring t = Trim(line);
-    if (t.size() < 5 || t[0] != L'!' || t[1] != L'[') return false;
-    int close = -1;
-    for (int i = 2, depth = 1; i < (int)t.size(); i++) {
-        if (t[(size_t)i] == L'[') depth++;
-        else if (t[(size_t)i] == L']') { depth--; if (depth == 0) { close = i; break; } }
-    }
-    if (close < 0 || close + 1 >= (int)t.size() || t[(size_t)close + 1] != L'(') return false;
-    if (t.back() != L')') return false;
-    alt = t.substr(2, (size_t)close - 2);
-    target = ParseLinkTarget(t.substr((size_t)close + 2, t.size() - (size_t)close - 3));
-    return true;
-}
-
 std::wstring HeadingAnchor(const std::wstring& text, std::set<std::wstring>& used) {
     std::wstring base = Slugify(text);
     if (base.empty()) base = L"section";
@@ -757,6 +352,637 @@ std::wstring HeadingAnchor(const std::wstring& text, std::set<std::wstring>& use
     used.insert(anchor);
     return anchor;
 }
+
+int MapAlign(MD_ALIGN align) {
+    switch (align) {
+    case MD_ALIGN_CENTER: return 1;
+    case MD_ALIGN_RIGHT: return 2;
+    case MD_ALIGN_LEFT: return 0;
+    default: return 0;
+    }
+}
+
+// md4c SAX -> LitheMD Document model adapter.
+struct MdBuilder {
+    const MarkdownContext& ctx;
+    std::vector<Block> blocks;
+    std::set<std::wstring> anchors;
+
+    struct Frame {
+        MD_BLOCKTYPE type = MD_BLOCK_DOC;
+        int savedLeaf = -1;
+        bool savedLeafIsCell = false;
+    };
+    std::vector<Frame> frames;
+    int leafIndex = -1;
+    bool leafIsCell = false;
+    std::vector<Inline> cellInlines;
+
+    int quoteDepth = 0;
+    struct ListCtx {
+        bool ordered = false;
+        int nextNumber = 1;
+    };
+    std::vector<ListCtx> lists;
+    std::vector<int> liBlocks;
+    std::vector<bool> liHasContent;
+
+    struct AlertCtx {
+        std::wstring label;
+        bool danger = false;
+        bool placed = false;
+    };
+    std::vector<AlertCtx> alerts;
+
+    int emDepth = 0;
+    int strongDepth = 0;
+    int delDepth = 0;
+    int underlineDepth = 0;
+    int markDepth = 0;
+    int supDepth = 0;
+    int subDepth = 0;
+    int linkDepth = 0;
+    std::wstring linkUrl;
+    bool linkAutolink = false;
+    struct SpanFrame {
+        MD_SPANTYPE type = MD_SPAN_EM;
+        int savedLinkDepth = 0;
+        std::wstring savedLinkUrl;
+        bool savedLinkAutolink = false;
+    };
+    std::vector<SpanFrame> spans;
+    std::vector<bool> mathDisplayStack;
+    std::wstring mathBuffer;
+    struct ImageCtx {
+        std::shared_ptr<ImageRef> ref;
+        std::wstring alt;
+    };
+    std::vector<ImageCtx> images;
+    std::map<int, std::vector<std::shared_ptr<ImageRef>>> blockImages;
+    std::set<int> displayMathBlocks;
+
+    int tableIndex = -1;
+    int tableRow = -1;
+    bool cellHeader = false;
+    int cellAlign = 0;
+
+    int footnoteSectionStart = -1;
+    int footnoteDefIndex = -1;
+    bool footnoteDefHasContent = false;
+    unsigned footnoteDefNumber = 0;
+
+    explicit MdBuilder(const MarkdownContext& context) : ctx(context) {}
+
+    void ApplyAlert(Block& block) {
+        if (alerts.empty()) return;
+        AlertCtx& alert = alerts.back();
+        if (alert.placed) return;
+        Inline badge;
+        badge.text = alert.label + L"  ";
+        badge.bold = true;
+        badge.role = alert.danger ? InlineRole::Danger : InlineRole::Accent;
+        block.inlines.insert(block.inlines.begin(), std::move(badge));
+        alert.placed = true;
+    }
+
+    void AddInline(Inline run) {
+        if (leafIsCell) {
+            AddRun(cellInlines, std::move(run));
+            return;
+        }
+        if (leafIndex >= 0 && leafIndex < (int)blocks.size())
+            AddRun(blocks[(size_t)leafIndex].inlines, std::move(run));
+    }
+
+    void AddStyled(const std::wstring& text, bool forceCode = false) {
+        if (text.empty()) return;
+        Inline r;
+        r.text = text;
+        r.bold = strongDepth > 0;
+        r.italic = emDepth > 0;
+        r.underline = underlineDepth > 0;
+        r.strike = delDepth > 0;
+        r.highlight = markDepth > 0;
+        r.code = forceCode;
+        r.link = linkDepth > 0;
+        r.url = linkUrl;
+        if (forceCode) r.role = InlineRole::CodeString;
+        else if (linkDepth > 0 && linkAutolink) r.role = InlineRole::Accent;
+        AddInline(std::move(r));
+    }
+
+    void FinalizeParagraph(int idx) {
+        if (idx < 0 || idx >= (int)blocks.size()) return;
+        Block& b = blocks[(size_t)idx];
+        if (b.kind != BlockKind::Paragraph) return;
+        if (idx != footnoteDefIndex) {
+            if (b.inlines.size() == 1 && b.inlines[0].math && displayMathBlocks.count(idx)) {
+                Block m;
+                m.kind = BlockKind::Math;
+                m.quote = b.quote;
+                m.math = b.inlines[0].math;
+                blocks[(size_t)idx] = std::move(m);
+                return;
+            }
+            auto it = blockImages.find(idx);
+            if (it != blockImages.end() && it->second.size() == 1 && b.inlines.size() == 1) {
+                std::shared_ptr<ImageRef> img = it->second[0];
+                if (img) {
+                    Block ib;
+                    ib.kind = BlockKind::Image;
+                    ib.quote = b.quote;
+                    ib.image = img;
+                    ib.text = img->alt;
+                    blocks[(size_t)idx] = std::move(ib);
+                    return;
+                }
+            }
+        }
+        b.text = PlainInlines(b.inlines);
+    }
+
+    int EnterBlock(MD_BLOCKTYPE type, void* detail) {
+        Frame frame;
+        frame.type = type;
+        frame.savedLeaf = leafIndex;
+        frame.savedLeafIsCell = leafIsCell;
+        frames.push_back(frame);
+
+        switch (type) {
+        case MD_BLOCK_DOC:
+            return 0;
+        case MD_BLOCK_QUOTE:
+            quoteDepth++;
+            leafIndex = -1;
+            leafIsCell = false;
+            return 0;
+        case MD_BLOCK_UL: {
+            leafIndex = -1;
+            leafIsCell = false;
+            ListCtx list;
+            list.ordered = false;
+            lists.push_back(list);
+            return 0;
+        }
+        case MD_BLOCK_OL: {
+            leafIndex = -1;
+            leafIsCell = false;
+            ListCtx list;
+            list.ordered = true;
+            auto* d = (MD_BLOCK_OL_DETAIL*)detail;
+            list.nextNumber = d ? (int)d->start : 1;
+            if (list.nextNumber <= 0) list.nextNumber = 1;
+            lists.push_back(list);
+            return 0;
+        }
+        case MD_BLOCK_LI: {
+            Block b;
+            b.kind = BlockKind::ListItem;
+            b.quote = quoteDepth > 0;
+            b.indent = std::max(0, (int)lists.size() - 1);
+            if (!lists.empty()) {
+                ListCtx& list = lists.back();
+                b.ordered = list.ordered;
+                if (list.ordered) b.number = list.nextNumber++;
+            }
+            auto* d = (MD_BLOCK_LI_DETAIL*)detail;
+            if (d && d->is_task) {
+                b.task = true;
+                b.checked = d->task_mark == L'x' || d->task_mark == L'X';
+            }
+            int idx = (int)blocks.size();
+            blocks.push_back(std::move(b));
+            leafIndex = idx;
+            leafIsCell = false;
+            liBlocks.push_back(idx);
+            liHasContent.push_back(false);
+            ApplyAlert(blocks[(size_t)idx]);
+            return 0;
+        }
+        case MD_BLOCK_H: {
+            Block b;
+            b.kind = BlockKind::Heading;
+            b.quote = quoteDepth > 0;
+            auto* d = (MD_BLOCK_H_DETAIL*)detail;
+            b.level = d ? (int)d->level : 1;
+            int idx = (int)blocks.size();
+            blocks.push_back(std::move(b));
+            leafIndex = idx;
+            leafIsCell = false;
+            ApplyAlert(blocks[(size_t)idx]);
+            return 0;
+        }
+        case MD_BLOCK_P: {
+            bool useLi = !liBlocks.empty() && !liHasContent.back();
+            bool useFn = footnoteDefIndex >= 0 && !footnoteDefHasContent;
+            if (useLi) {
+                leafIndex = liBlocks.back();
+                liHasContent.back() = true;
+                leafIsCell = false;
+            } else if (useFn) {
+                leafIndex = footnoteDefIndex;
+                footnoteDefHasContent = true;
+                leafIsCell = false;
+            } else {
+                Block b;
+                b.kind = BlockKind::Paragraph;
+                b.quote = quoteDepth > 0;
+                b.indent = lists.empty() ? 0 : std::max(0, (int)lists.size() - 1);
+                int idx = (int)blocks.size();
+                blocks.push_back(std::move(b));
+                leafIndex = idx;
+                leafIsCell = false;
+                ApplyAlert(blocks[(size_t)idx]);
+            }
+            return 0;
+        }
+        case MD_BLOCK_CODE: {
+            Block b;
+            b.kind = BlockKind::Code;
+            b.quote = quoteDepth > 0;
+            auto* d = (MD_BLOCK_CODE_DETAIL*)detail;
+            if (d) b.lang = Trim(AttrText(d->lang));
+            if (b.lang.empty() && d) {
+                std::wstring info = Trim(AttrText(d->info));
+                size_t sp = info.find_first_of(L" \t{");
+                b.lang = sp == std::wstring::npos ? info : info.substr(0, sp);
+            }
+            int idx = (int)blocks.size();
+            blocks.push_back(std::move(b));
+            leafIndex = idx;
+            leafIsCell = false;
+            return 0;
+        }
+        case MD_BLOCK_HTML: {
+            Block b;
+            b.kind = BlockKind::Paragraph;
+            b.quote = quoteDepth > 0;
+            int idx = (int)blocks.size();
+            blocks.push_back(std::move(b));
+            leafIndex = idx;
+            leafIsCell = false;
+            return 0;
+        }
+        case MD_BLOCK_HR: {
+            Block b;
+            b.kind = BlockKind::Hr;
+            b.quote = quoteDepth > 0;
+            blocks.push_back(std::move(b));
+            leafIndex = -1;
+            leafIsCell = false;
+            return 0;
+        }
+        case MD_BLOCK_TABLE: {
+            leafIndex = -1;
+            leafIsCell = false;
+            Block b;
+            b.kind = BlockKind::Table;
+            b.quote = quoteDepth > 0;
+            auto* d = (MD_BLOCK_TABLE_DETAIL*)detail;
+            unsigned cols = d ? d->col_count : 0;
+            b.table.aligns.assign(cols, 0);
+            tableIndex = (int)blocks.size();
+            blocks.push_back(std::move(b));
+            tableRow = -1;
+            return 0;
+        }
+        case MD_BLOCK_THEAD:
+        case MD_BLOCK_TBODY:
+            leafIndex = -1;
+            leafIsCell = false;
+            return 0;
+        case MD_BLOCK_TR: {
+            leafIndex = -1;
+            leafIsCell = false;
+            if (tableIndex >= 0 && tableIndex < (int)blocks.size()) {
+                auto& rows = blocks[(size_t)tableIndex].table.rows;
+                rows.push_back({});
+                tableRow = (int)rows.size() - 1;
+            }
+            return 0;
+        }
+        case MD_BLOCK_TH:
+        case MD_BLOCK_TD: {
+            leafIndex = -1;
+            leafIsCell = true;
+            cellInlines.clear();
+            cellHeader = type == MD_BLOCK_TH;
+            auto* d = (MD_BLOCK_TD_DETAIL*)detail;
+            cellAlign = d ? MapAlign(d->align) : 0;
+            return 0;
+        }
+        case MD_BLOCK_FOOTNOTE_DEF_SECTION:
+            leafIndex = -1;
+            leafIsCell = false;
+            footnoteSectionStart = (int)blocks.size();
+            return 0;
+        case MD_BLOCK_FOOTNOTE_DEF: {
+            leafIndex = -1;
+            leafIsCell = false;
+            auto* d = (MD_BLOCK_FOOTNOTE_DEF_DETAIL*)detail;
+            footnoteDefNumber = d ? d->id : 1;
+            Block b;
+            b.kind = BlockKind::Paragraph;
+            int idx = (int)blocks.size();
+            blocks.push_back(std::move(b));
+            footnoteDefIndex = idx;
+            footnoteDefHasContent = false;
+            leafIndex = idx;
+            return 0;
+        }
+        case MD_BLOCK_ADMONITION: {
+            leafIndex = -1;
+            leafIsCell = false;
+            quoteDepth++;
+            AlertCtx alert;
+            auto* d = (MD_BLOCK_ADMONITION_DETAIL*)detail;
+            std::wstring typeName = d ? ToLower(AttrText(d->type)) : L"note";
+            if (typeName == L"tip") alert.label = L"提示";
+            else if (typeName == L"important") alert.label = L"重要";
+            else if (typeName == L"warning") { alert.label = L"警告"; alert.danger = true; }
+            else if (typeName == L"caution") { alert.label = L"注意"; alert.danger = true; }
+            else alert.label = L"说明";
+            alerts.push_back(std::move(alert));
+            return 0;
+        }
+        default:
+            leafIndex = -1;
+            leafIsCell = false;
+            return 0;
+        }
+    }
+
+    int LeaveBlock(MD_BLOCKTYPE type, void* detail) {
+        (void)detail;
+        switch (type) {
+        case MD_BLOCK_P:
+            if (leafIndex >= 0 && leafIndex < (int)blocks.size() &&
+                blocks[(size_t)leafIndex].kind == BlockKind::Paragraph) {
+                FinalizeParagraph(leafIndex);
+            }
+            break;
+        case MD_BLOCK_H:
+            if (leafIndex >= 0 && leafIndex < (int)blocks.size()) {
+                Block& b = blocks[(size_t)leafIndex];
+                b.text = PlainInlines(b.inlines);
+                b.anchor = HeadingAnchor(b.text, anchors);
+            }
+            break;
+        case MD_BLOCK_CODE:
+            if (leafIndex >= 0 && leafIndex < (int)blocks.size()) {
+                Block& b = blocks[(size_t)leafIndex];
+                if (!b.text.empty() && b.text.back() == L'\n') b.text.pop_back();
+                b.inlines = HighlightCode(b.text, b.lang);
+            }
+            break;
+        case MD_BLOCK_LI:
+            if (leafIndex >= 0 && leafIndex < (int)blocks.size() &&
+                blocks[(size_t)leafIndex].kind == BlockKind::ListItem) {
+                blocks[(size_t)leafIndex].text = PlainInlines(blocks[(size_t)leafIndex].inlines);
+            }
+            if (!liBlocks.empty()) liBlocks.pop_back();
+            if (!liHasContent.empty()) liHasContent.pop_back();
+            break;
+        case MD_BLOCK_QUOTE:
+            if (quoteDepth > 0) quoteDepth--;
+            break;
+        case MD_BLOCK_UL:
+        case MD_BLOCK_OL:
+            if (!lists.empty()) lists.pop_back();
+            break;
+        case MD_BLOCK_TH:
+        case MD_BLOCK_TD: {
+            if (tableIndex >= 0 && tableIndex < (int)blocks.size() && tableRow >= 0) {
+                auto& table = blocks[(size_t)tableIndex].table;
+                if (tableRow < (int)table.rows.size()) {
+                    TableCell cell;
+                    cell.header = cellHeader;
+                    cell.align = cellAlign;
+                    cell.inlines = std::move(cellInlines);
+                    int col = (int)table.rows[(size_t)tableRow].size();
+                    if (col < (int)table.aligns.size()) table.aligns[(size_t)col] = cellAlign;
+                    table.rows[(size_t)tableRow].push_back(std::move(cell));
+                }
+            }
+            cellInlines.clear();
+            break;
+        }
+        case MD_BLOCK_TABLE:
+            tableIndex = -1;
+            tableRow = -1;
+            break;
+        case MD_BLOCK_TR:
+            tableRow = -1;
+            break;
+        case MD_BLOCK_FOOTNOTE_DEF: {
+            if (footnoteDefIndex >= 0 && footnoteDefIndex < (int)blocks.size()) {
+                Block& b = blocks[(size_t)footnoteDefIndex];
+                if (b.kind == BlockKind::Paragraph) FinalizeParagraph(footnoteDefIndex);
+                Inline num;
+                num.text = SuperscriptNumber(std::to_wstring(footnoteDefNumber)) + L"  ";
+                b.inlines.insert(b.inlines.begin(), std::move(num));
+            }
+            footnoteDefIndex = -1;
+            footnoteDefHasContent = false;
+            break;
+        }
+        case MD_BLOCK_FOOTNOTE_DEF_SECTION:
+            if (footnoteSectionStart >= 0 && footnoteSectionStart < (int)blocks.size()) {
+                Block hr;
+                hr.kind = BlockKind::Hr;
+                blocks.insert(blocks.begin() + (std::ptrdiff_t)footnoteSectionStart, std::move(hr));
+            }
+            footnoteSectionStart = -1;
+            break;
+        case MD_BLOCK_ADMONITION:
+            if (quoteDepth > 0) quoteDepth--;
+            if (!alerts.empty()) alerts.pop_back();
+            break;
+        default:
+            break;
+        }
+        if (!frames.empty()) {
+            Frame frame = frames.back();
+            frames.pop_back();
+            leafIndex = frame.savedLeaf;
+            leafIsCell = frame.savedLeafIsCell;
+        }
+        return 0;
+    }
+
+    int EnterSpan(MD_SPANTYPE type, void* detail) {
+        SpanFrame frame;
+        frame.type = type;
+        frame.savedLinkDepth = linkDepth;
+        frame.savedLinkUrl = linkUrl;
+        frame.savedLinkAutolink = linkAutolink;
+        spans.push_back(std::move(frame));
+        switch (type) {
+        case MD_SPAN_EM: emDepth++; break;
+        case MD_SPAN_STRONG: strongDepth++; break;
+        case MD_SPAN_DEL: delDepth++; break;
+        case MD_SPAN_U: underlineDepth++; break;
+        case MD_SPAN_MARK: markDepth++; break;
+        case MD_SPAN_SUPERSCRIPT: supDepth++; break;
+        case MD_SPAN_SUBSCRIPT: subDepth++; break;
+        case MD_SPAN_A: {
+            auto* d = (MD_SPAN_A_DETAIL*)detail;
+            linkDepth++;
+            linkUrl = d ? UnescapeUrl(AttrText(d->href)) : L"";
+            linkAutolink = d && d->is_autolink != 0;
+            break;
+        }
+        case MD_SPAN_LATEXMATH:
+        case MD_SPAN_LATEXMATH_DISPLAY:
+            mathDisplayStack.push_back(type == MD_SPAN_LATEXMATH_DISPLAY);
+            mathBuffer.clear();
+            break;
+        case MD_SPAN_IMG: {
+            auto* d = (MD_SPAN_IMG_DETAIL*)detail;
+            ImageCtx image;
+            if (d) image.ref = MakeImage(AttrText(d->src), L"", ctx);
+            images.push_back(std::move(image));
+            break;
+        }
+        case MD_SPAN_FOOTNOTE_REF: {
+            auto* d = (MD_SPAN_FOOTNOTE_REF_DETAIL*)detail;
+            if (d) {
+                Inline r;
+                r.text = SuperscriptNumber(std::to_wstring(d->id));
+                AddInline(std::move(r));
+            }
+            break;
+        }
+        default: break;
+        }
+        return 0;
+    }
+
+    int LeaveSpan(MD_SPANTYPE type, void* detail) {
+        (void)detail;
+        switch (type) {
+        case MD_SPAN_EM: if (emDepth > 0) emDepth--; break;
+        case MD_SPAN_STRONG: if (strongDepth > 0) strongDepth--; break;
+        case MD_SPAN_DEL: if (delDepth > 0) delDepth--; break;
+        case MD_SPAN_U: if (underlineDepth > 0) underlineDepth--; break;
+        case MD_SPAN_MARK: if (markDepth > 0) markDepth--; break;
+        case MD_SPAN_SUPERSCRIPT: if (supDepth > 0) supDepth--; break;
+        case MD_SPAN_SUBSCRIPT: if (subDepth > 0) subDepth--; break;
+        case MD_SPAN_LATEXMATH:
+        case MD_SPAN_LATEXMATH_DISPLAY: {
+            bool display = !mathDisplayStack.empty() && mathDisplayStack.back();
+            auto node = ParseMath(Trim(mathBuffer), display);
+            if (node) {
+                Inline r;
+                r.math = node;
+                AddInline(std::move(r));
+                if (display && !leafIsCell && leafIndex >= 0) displayMathBlocks.insert(leafIndex);
+                mathBuffer.clear();
+            } else {
+                AddStyled(mathBuffer);
+                mathBuffer.clear();
+            }
+            if (!mathDisplayStack.empty()) mathDisplayStack.pop_back();
+            break;
+        }
+        case MD_SPAN_IMG: {
+            if (!images.empty()) {
+                ImageCtx image = std::move(images.back());
+                images.pop_back();
+                if (image.ref) image.ref->alt = image.alt;
+                Inline placeholder;
+                placeholder.text = L"🖼 " + image.alt;
+                placeholder.role = InlineRole::Muted;
+                placeholder.italic = true;
+                AddInline(std::move(placeholder));
+                if (image.ref && !leafIsCell && leafIndex >= 0)
+                    blockImages[leafIndex].push_back(image.ref);
+            }
+            break;
+        }
+        default: break;
+        }
+        if (!spans.empty()) {
+            SpanFrame frame = spans.back();
+            spans.pop_back();
+            if (type == MD_SPAN_A) {
+                linkDepth = frame.savedLinkDepth;
+                linkUrl = frame.savedLinkUrl;
+                linkAutolink = frame.savedLinkAutolink;
+            }
+        }
+        return 0;
+    }
+
+    int OnText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size) {
+        std::wstring w = WideFromUtf8(std::string(text ? text : "", text ? size : 0));
+        if (!images.empty()) {
+            if (type == MD_TEXT_ENTITY) images.back().alt += DecodeEntities(w);
+            else if (type == MD_TEXT_BR || type == MD_TEXT_SOFTBR) images.back().alt += L" ";
+            else images.back().alt += w;
+            return 0;
+        }
+        if (leafIndex >= 0 && leafIndex < (int)blocks.size() &&
+            blocks[(size_t)leafIndex].kind == BlockKind::Code) {
+            blocks[(size_t)leafIndex].text += w;
+            return 0;
+        }
+        if (type == MD_TEXT_NULLCHAR) {
+            AddStyled(L"\uFFFD");
+            return 0;
+        }
+        if (type == MD_TEXT_BR) {
+            AddStyled(L"\n");
+            return 0;
+        }
+        if (type == MD_TEXT_SOFTBR) {
+            AddStyled(L" ");
+            return 0;
+        }
+        if (type == MD_TEXT_ENTITY) {
+            AddStyled(DecodeEntities(w));
+            return 0;
+        }
+        if (type == MD_TEXT_CODE) {
+            Inline r;
+            r.text = TrimCodeSpan(w);
+            r.code = true;
+            r.role = InlineRole::CodeString;
+            AddInline(std::move(r));
+            return 0;
+        }
+        if (type == MD_TEXT_HTML) {
+            std::wstring br = StripHtmlTag(w);
+            if (!br.empty()) AddStyled(br);
+            return 0;
+        }
+        if (type == MD_TEXT_LATEXMATH) {
+            mathBuffer += w;
+            return 0;
+        }
+        std::wstring t = ExpandEmoji(w);
+        if (supDepth > 0) t = ScriptText(t, true);
+        else if (subDepth > 0) t = ScriptText(t, false);
+        AddStyled(t);
+        return 0;
+    }
+
+    static int EnterBlockCb(MD_BLOCKTYPE type, void* detail, void* ud) {
+        return ((MdBuilder*)ud)->EnterBlock(type, detail);
+    }
+    static int LeaveBlockCb(MD_BLOCKTYPE type, void* detail, void* ud) {
+        return ((MdBuilder*)ud)->LeaveBlock(type, detail);
+    }
+    static int EnterSpanCb(MD_SPANTYPE type, void* detail, void* ud) {
+        return ((MdBuilder*)ud)->EnterSpan(type, detail);
+    }
+    static int LeaveSpanCb(MD_SPANTYPE type, void* detail, void* ud) {
+        return ((MdBuilder*)ud)->LeaveSpan(type, detail);
+    }
+    static int TextCb(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* ud) {
+        return ((MdBuilder*)ud)->OnText(type, text, size);
+    }
+};
 
 } // namespace
 
@@ -774,456 +1000,34 @@ std::wstring Slugify(const std::wstring& text) {
 
 std::vector<Inline> ParseMarkdownInlines(const std::wstring& text, const MarkdownContext& ctx,
                                          const std::map<std::wstring, std::wstring>* refs) {
-    InlineParser p(ctx, refs);
-    return p.Parse(text, 0, (int)text.size());
-}
-
-namespace {
-
-constexpr int kMaxMarkdownBlockDepth = 64;
-
-std::vector<Block> ParseBlocks(const std::vector<std::wstring>& lines, const MarkdownContext& ctx,
-                               const std::map<std::wstring, std::wstring>& refs,
-                               std::set<std::wstring>& anchors, bool quoted, int depth = 0) {
-    std::vector<Block> out;
-    auto parseInlines = [&](const std::wstring& t) {
-        return ParseMarkdownInlines(t, ctx, &refs);
-    };
-
-    int i = 0;
-    int n = (int)lines.size();
-    while (i < n) {
-        std::wstring line = lines[(size_t)i];
-        if (IsBlank(line)) { i++; continue; }
-
-        // Fenced code
-        {
-            std::wstring info;
-            wchar_t fenceChar = 0;
-            int fenceLen = 0;
-            if (IsFence(line, info, fenceChar, fenceLen)) {
-                Block b;
-                b.kind = BlockKind::Code;
-                b.quote = quoted;
-                b.lang = Trim(info);
-                size_t sp = b.lang.find_first_of(L" \t{");
-                if (sp != std::wstring::npos) b.lang = b.lang.substr(0, sp);
-                std::wstring code;
-                i++;
-                while (i < n) {
-                    std::wstring t = TrimLeft(lines[(size_t)i]);
-                    int cnt = 0;
-                    while (cnt < (int)t.size() && t[(size_t)cnt] == fenceChar) cnt++;
-                    if (cnt >= fenceLen) { i++; break; }
-                    if (!code.empty()) code += L"\n";
-                    code += lines[(size_t)i];
-                    i++;
-                }
-                b.text = code;
-                b.inlines = HighlightCode(code, b.lang);
-                out.push_back(std::move(b));
-                continue;
-            }
-        }
-
-        // Display math: $$ ... $$ or \[ ... \]
-        {
-            std::wstring t = Trim(line);
-            bool dollar = StartsWithI(t, L"$$");
-            bool bracket = StartsWithI(t, L"\\[");
-            if (dollar || bracket) {
-                std::wstring close = dollar ? L"$$" : L"\\]";
-                std::wstring body = t.substr(2);
-                bool closed = false;
-                if (body.size() >= 2 && body.substr(body.size() - 2) == close) {
-                    body = body.substr(0, body.size() - 2);
-                    closed = true;
-                    i++;
-                } else {
-                    i++;
-                    while (i < n) {
-                        std::wstring l = lines[(size_t)i];
-                        size_t p = l.find(close);
-                        if (p != std::wstring::npos) {
-                            body += L"\n" + l.substr(0, p);
-                            closed = true;
-                            i++;
-                            break;
-                        }
-                        body += L"\n" + l;
-                        i++;
-                    }
-                }
-                if (closed) {
-                    auto node = ParseMath(body, true);
-                    if (node) {
-                        Block b;
-                        b.kind = BlockKind::Math;
-                        b.math = node;
-                        b.quote = quoted;
-                        out.push_back(std::move(b));
-                        continue;
-                    }
-                }
-            }
-        }
-
-        int level = 0;
-        std::wstring headingText;
-        if (IsAtxHeading(line, level, headingText)) {
-            Block b;
-            b.kind = BlockKind::Heading;
-            b.level = level;
-            b.quote = quoted;
-            b.inlines = parseInlines(headingText);
-            b.text = headingText;
-            b.anchor = HeadingAnchor(headingText, anchors);
-            out.push_back(std::move(b));
-            i++;
-            continue;
-        }
-        if (i + 1 < n && IsSetext(lines[(size_t)i + 1], level) && !Trim(line).empty()) {
-            Block b;
-            b.kind = BlockKind::Heading;
-            b.level = level;
-            b.quote = quoted;
-            b.text = Trim(line);
-            b.inlines = parseInlines(b.text);
-            b.anchor = HeadingAnchor(b.text, anchors);
-            out.push_back(std::move(b));
-            i += 2;
-            continue;
-        }
-        if (IsHr(line)) {
-            Block b;
-            b.kind = BlockKind::Hr;
-            b.quote = quoted;
-            out.push_back(std::move(b));
-            i++;
-            continue;
-        }
-
-        // Block quote
-        if (TrimLeft(line).size() > 0 && TrimLeft(line)[0] == L'>') {
-            if (depth >= kMaxMarkdownBlockDepth) {
-                // Extremely deep quote nesting would otherwise recurse until
-                // the stack overflows. Flatten the remaining markers to text.
-                std::wstring flat = TrimLeft(line);
-                while (!flat.empty() && flat[0] == L'>') {
-                    flat.erase(flat.begin());
-                    if (!flat.empty() && flat[0] == L' ') flat.erase(flat.begin());
-                }
-                Block b;
-                b.kind = BlockKind::Paragraph;
-                b.quote = true;
-                b.text = flat;
-                b.inlines = parseInlines(flat);
-                out.push_back(std::move(b));
-                i++;
-                continue;
-            }
-            std::vector<std::wstring> inner;
-            while (i < n) {
-                std::wstring l = lines[(size_t)i];
-                std::wstring tl = TrimLeft(l);
-                if (!tl.empty() && tl[0] == L'>') {
-                    std::wstring rest = tl.substr(1);
-                    if (!rest.empty() && rest[0] == L' ') rest = rest.substr(1);
-                    inner.push_back(rest);
-                    i++;
-                } else if (IsBlank(l)) {
-                    if (i + 1 < n) {
-                        std::wstring nx = TrimLeft(lines[(size_t)i + 1]);
-                        if (!nx.empty() && nx[0] == L'>') {
-                            std::wstring after = TrimLeft(nx.substr(1));
-                            bool nextAlert = after.size() >= 4 && after[0] == L'[' &&
-                                             after[1] == L'!' && after.back() == L']';
-                            if (nextAlert) break;
-                            inner.push_back(L"");
-                            i++;
-                            continue;
-                        }
-                    }
-                    break;
-                } else break;
-            }
-            std::wstring alertLabel;
-            bool alertDanger = false;
-            for (size_t k = 0; k < inner.size(); k++) {
-                std::wstring t = Trim(inner[k]);
-                if (t.size() < 4 || t[0] != L'[' || t[1] != L'!' || t.back() != L']') continue;
-                std::wstring type = ToLower(t.substr(2, t.size() - 3));
-                if (type == L"note") alertLabel = L"说明";
-                else if (type == L"tip") alertLabel = L"提示";
-                else if (type == L"important") alertLabel = L"重要";
-                else if (type == L"warning") { alertLabel = L"警告"; alertDanger = true; }
-                else if (type == L"caution") { alertLabel = L"注意"; alertDanger = true; }
-                else break;
-                inner.erase(inner.begin() + (std::ptrdiff_t)k);
-                break;
-            }
-            std::vector<Block> sub = ParseBlocks(inner, ctx, refs, anchors, true, depth + 1);
-            if (!alertLabel.empty()) {
-                Inline badge;
-                badge.text = alertLabel + L"  ";
-                badge.bold = true;
-                badge.role = alertDanger ? InlineRole::Danger : InlineRole::Accent;
-                bool placed = false;
-                if (!sub.empty()) {
-                    Block& first = sub.front();
-                    if (first.kind == BlockKind::Paragraph || first.kind == BlockKind::ListItem ||
-                        first.kind == BlockKind::Quote || first.kind == BlockKind::Heading) {
-                        first.inlines.insert(first.inlines.begin(), badge);
-                        placed = true;
-                    }
-                }
-                if (!placed) {
-                    Block label;
-                    label.kind = BlockKind::Paragraph;
-                    label.quote = true;
-                    label.inlines.push_back(badge);
-                    out.push_back(std::move(label));
-                }
-            }
-            for (auto& b : sub) { b.quote = true; out.push_back(std::move(b)); }
-            continue;
-        }
-
-        // Table
-        if (line.find(L'|') != std::wstring::npos && i + 1 < n) {
-            std::vector<int> aligns;
-            if (IsTableSeparator(lines[(size_t)i + 1], aligns)) {
-                Block b;
-                b.kind = BlockKind::Table;
-                b.quote = quoted;
-                b.table.aligns = aligns;
-                std::vector<std::wstring> header = SplitTableRow(line);
-                std::vector<TableCell> hrow;
-                for (size_t c = 0; c < header.size(); c++) {
-                    TableCell cell;
-                    cell.header = true;
-                    cell.align = c < aligns.size() ? aligns[c] : 0;
-                    cell.inlines = parseInlines(header[c]);
-                    hrow.push_back(std::move(cell));
-                }
-                b.table.rows.push_back(std::move(hrow));
-                i += 2;
-                while (i < n && !IsBlank(lines[(size_t)i]) && lines[(size_t)i].find(L'|') != std::wstring::npos) {
-                    std::vector<std::wstring> row = SplitTableRow(lines[(size_t)i]);
-                    std::vector<TableCell> cells;
-                    size_t colCount = b.table.rows[0].size();
-                    for (size_t c = 0; c < colCount; c++) {
-                        TableCell cell;
-                        cell.align = c < aligns.size() ? aligns[c] : 0;
-                        if (c < row.size()) cell.inlines = parseInlines(row[c]);
-                        cells.push_back(std::move(cell));
-                    }
-                    b.table.rows.push_back(std::move(cells));
-                    i++;
-                }
-                out.push_back(std::move(b));
-                continue;
-            }
-        }
-
-        // List item
-        ListStart ls = ParseListStart(line);
-        if (ls.ok) {
-            Block b;
-            b.kind = BlockKind::ListItem;
-            b.quote = quoted;
-            b.indent = ls.indent;
-            b.ordered = ls.ordered;
-            b.number = ls.number;
-            b.task = ls.task;
-            b.checked = ls.checked;
-            std::wstring item = ls.rest;
-            i++;
-            // simple continuation lines
-            while (i < n) {
-                std::wstring l = lines[(size_t)i];
-                if (IsBlank(l)) break;
-                ListStart nx = ParseListStart(l);
-                if (nx.ok) break;
-                {
-                    std::wstring info2;
-                    wchar_t fc2 = 0;
-                    int fl2 = 0;
-                    if (IsAtxHeading(l, level, headingText) || IsFence(l, info2, fc2, fl2)) break;
-                }
-                if (!l.empty() && l[0] != L' ' && l[0] != L'\t') break;
-                item += L"\n" + Trim(l);
-                i++;
-            }
-            b.text = item;
-            b.inlines = parseInlines(item);
-            out.push_back(std::move(b));
-            continue;
-        }
-
-        // Standalone image
-        {
-            std::wstring alt, target;
-            if (StandaloneImage(line, alt, target)) {
-                auto img = MakeImage(target, alt, ctx);
-                if (img) {
-                    Block b;
-                    b.kind = BlockKind::Image;
-                    b.quote = quoted;
-                    b.image = img;
-                    b.text = alt;
-                    out.push_back(std::move(b));
-                    i++;
-                    continue;
-                }
-            }
-        }
-
-        // Paragraph
-        std::wstring para;
-        while (i < n) {
-            std::wstring l = lines[(size_t)i];
-            if (IsBlank(l)) break;
-            if (!para.empty()) {
-                if (IsAtxHeading(l, level, headingText) || IsHr(l)) break;
-                std::wstring info;
-                wchar_t fc; int fl;
-                if (IsFence(l, info, fc, fl)) break;
-                ListStart lx = ParseListStart(l);
-                if (lx.ok) break;
-                std::wstring tl = TrimLeft(l);
-                if (!tl.empty() && tl[0] == L'>') break;
-                if (l.find(L'|') != std::wstring::npos && i + 1 < n) {
-                    std::vector<int> al;
-                    if (IsTableSeparator(lines[(size_t)i + 1], al)) break;
-                }
-                std::wstring a, t;
-                if (StandaloneImage(l, a, t)) break;
-            }
-            if (!para.empty()) para += L"\n";
-            para += l;
-            i++;
-        }
-        Block b;
-        b.kind = BlockKind::Paragraph;
-        b.quote = quoted;
-        b.text = para;
-        b.inlines = parseInlines(para);
-        out.push_back(std::move(b));
+    (void)refs;
+    std::vector<Inline> out;
+    for (auto& block : ParseMarkdown(text, ctx)) {
+        for (auto& run : block.inlines) AddRun(out, run);
     }
     return out;
 }
 
-} // namespace
-
 std::vector<Block> ParseMarkdown(const std::wstring& text, const MarkdownContext& ctx) {
     std::wstring src = NormalizeNewlines(text);
-    // Strip UTF-8 BOM-ish leading marker.
     if (!src.empty() && src[0] == 0xFEFF) src.erase(0, 1);
-    std::vector<std::wstring> lines = SplitLines(src);
+    src = NormalizeMathDelimiters(src);
+    std::string utf8 = Utf8FromWide(src);
 
-    std::map<std::wstring, std::wstring> refs;
-    std::map<std::wstring, std::wstring> footnotes;
-    std::vector<std::wstring> filtered;
-    filtered.reserve(lines.size());
-    // Extract link/footnote reference definitions outside code fences.
-    bool inFence = false;
-    for (size_t li = 0; li < lines.size(); li++) {
-        const std::wstring& l = lines[li];
-        std::wstring info;
-        wchar_t fc = 0; int fl = 0;
-        if (IsFence(l, info, fc, fl)) {
-            inFence = !inFence;
-            filtered.push_back(l);
-            continue;
-        }
-        if (!inFence) {
-            std::wstring t = TrimLeft(l);
-            if (t.size() > 4 && t[0] == L'[' && t[1] == L'^') {
-                size_t close = t.find(L"]:");
-                if (close != std::wstring::npos && close > 2) {
-                    std::wstring id = ToLower(Trim(t.substr(2, close - 2)));
-                    std::wstring body = Trim(t.substr(close + 2));
-                    while (li + 1 < lines.size()) {
-                        std::wstring next = lines[li + 1];
-                        if (next.empty() || (next[0] != L' ' && next[0] != L'\t')) break;
-                        body += L" " + Trim(next);
-                        li++;
-                    }
-                    if (!id.empty()) { footnotes[id] = body; continue; }
-                }
-            }
-            if (t.size() > 3 && t[0] == L'[') {
-                size_t close = t.find(L"]:");
-                if (close != std::wstring::npos) {
-                    std::wstring id = ToLower(Trim(t.substr(1, close - 1)));
-                    std::wstring rest = Trim(t.substr(close + 2));
-                    std::wstring target = ParseLinkTarget(rest);
-                    if (!id.empty() && !target.empty()) {
-                        refs[id] = target;
-                        continue;
-                    }
-                }
-            }
-        }
-        filtered.push_back(l);
-    }
+    MD_PARSER parser{};
+    parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_PERMISSIVEAUTOLINKS |
+                   MD_FLAG_TASKLISTS | MD_FLAG_LATEXMATHSPANS | MD_FLAG_SUPERSCRIPTS |
+                   MD_FLAG_SUBSCRIPTS | MD_FLAG_ADMONITIONS | MD_FLAG_FOOTNOTES |
+                   MD_FLAG_HIGHLIGHT;
+    parser.enter_block = MdBuilder::EnterBlockCb;
+    parser.leave_block = MdBuilder::LeaveBlockCb;
+    parser.enter_span = MdBuilder::EnterSpanCb;
+    parser.leave_span = MdBuilder::LeaveSpanCb;
+    parser.text = MdBuilder::TextCb;
 
-    std::map<std::wstring, int> usedFootnotes;
-    std::vector<std::wstring> usedOrder;
-    if (!footnotes.empty()) {
-        inFence = false;
-        for (auto& l : filtered) {
-            std::wstring info;
-            wchar_t fc = 0; int fl = 0;
-            if (IsFence(l, info, fc, fl)) { inFence = !inFence; continue; }
-            if (inFence) continue;
-            std::wstring replaced;
-            for (size_t i = 0; i < l.size();) {
-                if (l[i] == L'[' && i + 1 < l.size() && l[i + 1] == L'^') {
-                    size_t close = l.find(L']', i + 2);
-                    if (close != std::wstring::npos) {
-                        std::wstring id = ToLower(Trim(l.substr(i + 2, close - i - 2)));
-                        auto it = footnotes.find(id);
-                        if (it != footnotes.end()) {
-                            auto seen = usedFootnotes.find(id);
-                            int number = 0;
-                            if (seen == usedFootnotes.end()) {
-                                number = (int)usedOrder.size() + 1;
-                                usedFootnotes[id] = number;
-                                usedOrder.push_back(id);
-                            } else {
-                                number = seen->second;
-                            }
-                            replaced += SuperscriptNumber(std::to_wstring(number));
-                            i = close + 1;
-                            continue;
-                        }
-                    }
-                }
-                replaced += l[i++];
-            }
-            l = replaced;
-        }
-    }
-
-    std::set<std::wstring> anchors;
-    std::vector<Block> blocks = ParseBlocks(filtered, ctx, refs, anchors, false);
-    if (!usedOrder.empty()) {
-        Block hr;
-        hr.kind = BlockKind::Hr;
-        blocks.push_back(std::move(hr));
-        for (auto& id : usedOrder) {
-            auto it = footnotes.find(id);
-            if (it == footnotes.end()) continue;
-            Block note;
-            note.kind = BlockKind::Paragraph;
-            note.text = SuperscriptNumber(std::to_wstring(usedFootnotes[id])) + L"  " + it->second;
-            note.inlines = ParseMarkdownInlines(note.text, ctx, &refs);
-            blocks.push_back(std::move(note));
-        }
-    }
-    return blocks;
+    MdBuilder builder(ctx);
+    if (!utf8.empty()) md_parse(utf8.data(), (MD_SIZE)utf8.size(), &parser, &builder);
+    return std::move(builder.blocks);
 }
 
 // ---------------------------------------------------------------- highlight
@@ -1419,7 +1223,7 @@ std::vector<Inline> HighlightCode(const std::wstring& code, const std::wstring& 
                 if (code[e] == q) {
                     size_t qn = 0;
                     while (e + qn < (size_t)n && code[e + qn] == q) qn++;
-                    if (qn >= (q == L'"' && i + 2 < n && code[(size_t)i + 1] == L'"') ? 3 : 1) { e += qn; break; }
+                    if (qn >= ((q == L'"' && i + 2 < n && code[(size_t)i + 1] == L'"') ? 3 : 1)) { e += qn; break; }
                 }
                 if (q != L'`' && code[e] == L'\n') break;
                 e++;

@@ -60,18 +60,38 @@ DocView::PagedGeometry DocView::ComputePagedGeometry(float viewW) const {
     int n = paged_->PageCount();
     if (n <= 0) return g;
     viewW = std::max(1.0f, viewW);
+    float viewH = std::max(1.0f, heightDip());
     const float gap = 18.0f;
     const float margin = 24.0f;
     const float top = 18.0f;
     const int cols = twoPage_ ? 2 : 1;
-    float pageW = 1.0f;
-    if (pageFitWidth_) {
-        float avail = std::max(160.0f, viewW - margin * 2.0f);
-        pageW = cols == 2 ? std::max(120.0f, (avail - gap) * 0.5f) : avail;
-    } else {
-        float pageBase = std::min(viewW - 96.0f, 900.0f);
-        if (pageBase < 260.0f) pageBase = std::max(180.0f, viewW - 40.0f);
-        pageW = pageBase * (float)zoom_;
+
+    auto pageAspect = [&](int i) {
+        float pw = 1, ph = 1;
+        if (i < (int)pagedState_.pageSizes.size()) {
+            pw = pagedState_.pageSizes[(size_t)i].first;
+            ph = pagedState_.pageSizes[(size_t)i].second;
+        } else if (!paged_->PageSize(i, pw, ph)) {
+            pw = 1;
+            ph = 1;
+        }
+        if (pw <= 0 || ph <= 0) return 1.0f;
+        return ph / pw;
+    };
+
+    float availW = std::max(160.0f, viewW - margin * 2.0f);
+    float widthFitW = cols == 2 ? std::max(120.0f, (availW - gap) * 0.5f) : availW;
+    float pageBase = std::min(viewW - 96.0f, 900.0f);
+    if (pageBase < 260.0f) pageBase = std::max(180.0f, viewW - 40.0f);
+    float fixedW = pageBase * (float)zoom_;
+    float refAspect = pageAspect(0);
+    float heightFitW = std::max(120.0f, viewH - top * 2.0f) / refAspect;
+    float pageW = fixedW;
+    switch (pageFitMode_) {
+    case PageFitMode::Width: pageW = widthFitW; break;
+    case PageFitMode::Height: pageW = heightFitW; break;
+    case PageFitMode::Page: pageW = std::min(widthFitW, heightFitW); break;
+    default: break;
     }
     pageW = std::max(40.0f, pageW);
     float pairW = cols == 2 ? pageW * 2.0f + gap : pageW;
@@ -84,30 +104,13 @@ DocView::PagedGeometry DocView::ComputePagedGeometry(float viewW) const {
         for (int c = 0; c < cols; c++) {
             int i = rowStart + c;
             if (i >= n) break;
-            float pw = 1, ph = 1;
-            if (i < (int)pagedState_.pageSizes.size()) {
-                pw = pagedState_.pageSizes[(size_t)i].first;
-                ph = pagedState_.pageSizes[(size_t)i].second;
-            } else if (!paged_->PageSize(i, pw, ph)) {
-                pw = 1;
-                ph = 1;
-            }
-            if (pw <= 0 || ph <= 0) { pw = 1; ph = 1; }
-            rowH = std::max(rowH, pageW * (ph / pw));
+            float pageH = pageW * pageAspect(i);
+            rowH = std::max(rowH, pageH);
         }
         for (int c = 0; c < cols; c++) {
             int i = rowStart + c;
             if (i >= n) break;
-            float pw = 1, ph = 1;
-            if (i < (int)pagedState_.pageSizes.size()) {
-                pw = pagedState_.pageSizes[(size_t)i].first;
-                ph = pagedState_.pageSizes[(size_t)i].second;
-            } else if (!paged_->PageSize(i, pw, ph)) {
-                pw = 1;
-                ph = 1;
-            }
-            if (pw <= 0 || ph <= 0) { pw = 1; ph = 1; }
-            float pageH = pageW * (ph / pw);
+            float pageH = pageW * pageAspect(i);
             g.pages[(size_t)i].rect = { startX + c * (pageW + gap), y, pageW, pageH };
             g.pages[(size_t)i].pageW = pageW;
             g.pages[(size_t)i].pageH = pageH;
@@ -115,7 +118,7 @@ DocView::PagedGeometry DocView::ComputePagedGeometry(float viewW) const {
         y += rowH + gap;
     }
     g.contentW = std::max(viewW, pairW + margin * 2.0f);
-    g.contentH = y + 4.0f;
+    g.contentH = std::max(0.0f, y - gap + 4.0f);
     g.valid = true;
     return g;
 }
@@ -187,20 +190,26 @@ bool DocView::ScrollToPage(int index) {
     return true;
 }
 
-void DocView::SetPageFitWidth(bool on) {
-    if (!SupportsPagedReading() || pageFitWidth_ == on) return;
+void DocView::SetPageFit(PageFitMode mode) {
+    if (!SupportsPagedReading() || pageFitMode_ == mode) return;
     int current = CurrentPageIndex();
-    pageFitWidth_ = on;
+    pageFitMode_ = mode;
     twoPageAutoFit_ = false;
     if (current >= 0) {
         PagedGeometry g = ComputePagedGeometry(PageWidth());
         if (g.valid && current < (int)g.pages.size()) {
-            scrollY_ = std::max(0.0f, g.pages[(size_t)current].rect.y - 14.0f);
+            int rowStart = twoPage_ ? current - (current % 2) : current;
+            scrollY_ = std::max(0.0f, g.pages[(size_t)rowStart].rect.y - 14.0f);
             scrollX_ = 0;
         }
     }
     UpdateScrollBars();
     InvalidateAll();
+    if (events_.statusChanged) events_.statusChanged();
+}
+
+void DocView::SetPageFitWidth(bool on) {
+    SetPageFit(on ? PageFitMode::Width : PageFitMode::Free);
 }
 
 void DocView::SetTwoPage(bool on) {
@@ -210,10 +219,10 @@ void DocView::SetTwoPage(bool on) {
     // Entering spread view should show both facing pages at once. Remember
     // whether fit-width was auto-enabled so leaving spread view restores it.
     if (on) {
-        twoPageAutoFit_ = !pageFitWidth_;
-        if (twoPageAutoFit_) pageFitWidth_ = true;
+        twoPageAutoFit_ = pageFitMode_ == PageFitMode::Free;
+        if (twoPageAutoFit_) pageFitMode_ = PageFitMode::Width;
     } else if (twoPageAutoFit_) {
-        pageFitWidth_ = false;
+        pageFitMode_ = PageFitMode::Free;
         twoPageAutoFit_ = false;
     }
     if (current >= 0) {
@@ -226,6 +235,7 @@ void DocView::SetTwoPage(bool on) {
     }
     UpdateScrollBars();
     InvalidateAll();
+    if (events_.statusChanged) events_.statusChanged();
 }
 
 void DocView::ResetFindState() {

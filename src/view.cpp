@@ -309,7 +309,7 @@ void DocView::SetZoom(double zoom) {
     zoom_ = Clampf((float)zoom, 0.6f, 2.5f);
     // An explicit zoom always leaves fit-width mode; the same button or
     // Ctrl+0 should behave like switching back to a fixed percentage.
-    pageFitWidth_ = false;
+    pageFitMode_ = DocView::PageFitMode::Free;
     twoPageAutoFit_ = false;
     if (!paged_ && oldZoom > 0.001f && std::abs(zoom_ - oldZoom) > 0.0005f)
         InkScaleForZoom(zoom_ / oldZoom);
@@ -394,7 +394,7 @@ void DocView::ClearDocument() {
     if (middlePan_) EndMiddlePan();
     CancelInkAutoShape();
     ResetFindState();
-    pageFitWidth_ = false;
+    pageFitMode_ = DocView::PageFitMode::Free;
     twoPage_ = false;
     twoPageAutoFit_ = false;
     scrollMetricsValid_ = false;
@@ -463,7 +463,7 @@ void DocView::SetDocument(std::unique_ptr<Document> doc, bool preserveScroll, bo
     if (middlePan_) EndMiddlePan();
     CancelInkAutoShape();
     ResetFindState();
-    pageFitWidth_ = false;
+    pageFitMode_ = DocView::PageFitMode::Free;
     twoPage_ = false;
     twoPageAutoFit_ = false;
     scrollMetricsValid_ = false;
@@ -604,7 +604,7 @@ void DocView::SetError(const std::wstring& message, const std::wstring& path, co
     if (canvas_) canvas_->ClearImageCache();
     paged_.reset();
     ResetFindState();
-    pageFitWidth_ = false;
+    pageFitMode_ = DocView::PageFitMode::Free;
     twoPage_ = false;
     twoPageAutoFit_ = false;
     errorMessage_ = message;
@@ -4502,6 +4502,17 @@ void DocView::ScrollBy(float dx, float dy) {
 }
 
 void DocView::ScrollPage(int dir) {
+    if (SupportsPagedReading() && (PageFitHeight() || PageFitWholePage())) {
+        int current = CurrentPageIndex();
+        if (current < 0) current = 0;
+        int step = twoPage_ ? 2 : 1;
+        int rowStart = twoPage_ ? current - (current % 2) : current;
+        int target = rowStart + dir * step;
+        if (target < 0) target = 0;
+        if (target >= PageCount()) return;
+        ScrollToPage(target);
+        return;
+    }
     ScrollBy(0, dir * heightDip() * 0.9f);
 }
 

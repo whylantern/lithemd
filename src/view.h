@@ -201,8 +201,13 @@ public:
     int PageCount() const { return paged_ ? paged_->PageCount() : 0; }
     int CurrentPageNumber() const;
     bool ScrollToPage(int index);
-    bool PageFitWidth() const { return pageFitWidth_; }
+    enum class PageFitMode { Free, Width, Height, Page };
+    PageFitMode PageFit() const { return pageFitMode_; }
+    bool PageFitWidth() const { return pageFitMode_ == PageFitMode::Width; }
+    bool PageFitHeight() const { return pageFitMode_ == PageFitMode::Height; }
+    bool PageFitWholePage() const { return pageFitMode_ == PageFitMode::Page; }
     bool TwoPage() const { return twoPage_; }
+    void SetPageFit(PageFitMode mode);
     void SetPageFitWidth(bool on);
     void SetTwoPage(bool on);
     void OpenFindBar();
@@ -551,7 +556,7 @@ private:
     DRect findPrevRect_{};
     DRect findNextRect_{};
     DRect findCloseRect_{};
-    bool pageFitWidth_ = false;
+    PageFitMode pageFitMode_ = PageFitMode::Free;
     bool twoPage_ = false;
     bool twoPageAutoFit_ = false;
 

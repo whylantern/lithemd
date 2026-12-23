@@ -92,7 +92,19 @@ foreach ($opt in @(@('-O2',@()), @('-O2',@('-fno-reorder-blocks','-fno-reorder-b
 }
 if (-not $minizBuilt) { throw 'miniz compile failed' }
 
-$objects = @($minizObject)
+Write-Host 'compiling pugixml...'
+$pugiObject = Join-Path $build 'pugixml.o'
+Remove-Item -LiteralPath $pugiObject -Force -ErrorAction SilentlyContinue
+& $cxx @common '-O2' -c (Join-Path $root 'vendor\pugixml\pugixml.cpp') -o $pugiObject 2>&1 | Out-Host
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $pugiObject)) { throw 'pugixml compile failed' }
+
+Write-Host 'compiling md4c...'
+$md4cObject = Join-Path $build 'md4c.o'
+Remove-Item -LiteralPath $md4cObject -Force -ErrorAction SilentlyContinue
+& $gcc @('-O2') @defs -c (Join-Path $root 'vendor\md4c\md4c.c') -o $md4cObject 2>&1 | Out-Host
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $md4cObject)) { throw 'md4c compile failed' }
+
+$objects = @($minizObject, $pugiObject, $md4cObject)
 $srcRoot = Join-Path $root 'src'
 $sources = Get-ChildItem $srcRoot -Recurse -Filter '*.cpp' | Sort-Object FullName
 if ($sources.Count -eq 0) { throw 'no source files found' }
