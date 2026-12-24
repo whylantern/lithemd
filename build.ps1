@@ -146,7 +146,7 @@ $objects += [string]$resObj
 
 $tmpExe = Join-Path $build 'lithemd.exe'
 $libs = @(
-    '-ld2d1', '-ldwrite', '-lwindowscodecs', '-lole32', '-loleaut32', '-luuid',
+    '-ld2d1', '-ldwrite', '-lwindowscodecs', '-lole32', '-loleaut32', '-luuid', '-lsapi',
     '-lshell32', '-lshlwapi', '-lcomdlg32', '-lgdi32', '-luser32', '-ldwmapi',
     '-ladvapi32', '-lcomctl32', '-luxtheme', '-lbcrypt', '-lwinmm'
 )

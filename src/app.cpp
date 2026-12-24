@@ -13,6 +13,7 @@
 #include "file_watch.h"
 #include "file_policy.h"
 #include "reading_positions.h"
+#include "speech_reader.h"
 #include "ui/drawer.h"
 #include "ui/editor_pane.h"
 #include "ui/flyout.h"
@@ -101,7 +102,14 @@ enum : int {
     CMD_WORKSPACE_EXPAND,
     CMD_WORKSPACE_HIDE,
     CMD_SPLIT,
+    CMD_SPLIT_MENU,
+    CMD_SPLIT_CURRENT,
+    CMD_SPLIT_CHOOSE,
+    CMD_READ_ALOUD,
+    CMD_SPEECH_PAUSE,
+    CMD_SPEECH_STOP,
     CMD_PRESENT,
+    CMD_SPLIT_TAB_BASE = 1500,
     CMD_ENC_AUTO = 1200,
     CMD_ENC_UTF8,
     CMD_ENC_UTF16LE,
@@ -162,6 +170,7 @@ const std::vector<ShortcutCommandDef>& ShortcutCommands() {
         { L"path", L"输入路径", CMD_PATH, false, { { ShortcutCtrl, 'L' } } },
         { L"workspace", L"工作区", CMD_WORKSPACE, false, { { ShortcutCtrl | ShortcutShift, 'E' } } },
         { L"split", L"分屏", CMD_SPLIT, false, { { ShortcutCtrl, '\\' } } },
+        { L"speech", L"朗读", CMD_READ_ALOUD, false, { { ShortcutCtrl | ShortcutAlt, 'R' } } },
         { L"present", L"演示模式", CMD_PRESENT, false, { { 0, VK_F11 } } },
         { L"reload", L"刷新", CMD_RELOAD, false, { { 0, VK_F5 }, { ShortcutCtrl, 'R' } } },
         { L"closetab", L"关闭标签", CMD_CLOSE_TAB, false, { { ShortcutCtrl, 'W' } } },
@@ -2825,6 +2834,18 @@ private:
                 AdvanceHoverAnim();
                 return 0;
             }
+            if (wp == 5) {
+                bool wasPaused = speech_.Paused();
+                speech_.Poll();
+                if (!speech_.Speaking()) {
+                    KillTimer(hwnd_, 5);
+                    speechTimer_ = 0;
+                    InvalidateChrome();
+                } else if (speech_.Paused() != wasPaused) {
+                    InvalidateChrome();
+                }
+                return 0;
+            }
             break;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -3034,6 +3055,11 @@ private:
         if (active_ >= 0 && active_ < (int)tabs_.size()) return tabs_[(size_t)active_].view.get();
         return home_.get();
     }
+    DocView* CommandView() {
+        if (split_ && splitView_ && IsWindowVisible(splitView_->hwnd()) && focusedPane_ == 1)
+            return splitView_.get();
+        return ActiveView();
+    }
     Tab* ActiveTab() {
         if (active_ >= 0 && active_ < (int)tabs_.size()) return &tabs_[(size_t)active_];
         return nullptr;
@@ -3056,6 +3082,7 @@ private:
     void ForEachView(Fn fn) {
         if (home_) fn(home_.get());
         for (auto& t : tabs_) if (t.view) fn(t.view.get());
+        if (splitView_) fn(splitView_.get());
     }
 
     void WireView(DocView* view, bool home) {
@@ -3137,6 +3164,11 @@ private:
                 editColumn_ = column;
                 InvalidateChrome();
             }
+        };
+        ev.focused = [this, view, home] {
+            if (home) focusedPane_ = 0;
+            else if (splitView_ && view == splitView_.get()) focusedPane_ = 1;
+            else if (view == ActiveView()) focusedPane_ = 0;
         };
         view->SetEvents(std::move(ev));
     }
@@ -3267,7 +3299,7 @@ private:
     }
 
     void DispatchShortcut(int cmd) {
-        DocView* view = ActiveView();
+        DocView* view = CommandView();
         switch (cmd) {
         case CMD_COPY:
             if (view) view->CopySelection();
@@ -3302,7 +3334,45 @@ private:
         }
     }
 
+    void StopSpeech() {
+        speech_.Stop();
+        if (hwnd_ && speechTimer_) {
+            KillTimer(hwnd_, 5);
+            speechTimer_ = 0;
+        }
+        InvalidateChrome();
+    }
+
+    void StartSpeech() {
+        DocView* view = CommandView();
+        if (!view || !view->CanReadText()) return;
+        std::wstring text = view->SpeechText();
+        std::wstring error;
+        if (!speech_.Speak(text, &error)) {
+            if (!error.empty())
+                MessageBoxW(hwnd_, TranslateUi(error).c_str(), L"LitheMD", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (hwnd_ && !speechTimer_) speechTimer_ = SetTimer(hwnd_, 5, 180, nullptr);
+        InvalidateChrome();
+    }
+
+    void ToggleSpeechPause() {
+        if (!speech_.Speaking()) return;
+        if (speech_.Paused()) speech_.Resume();
+        else speech_.Pause();
+        InvalidateChrome();
+    }
+
     void Command(int id) {
+        if (id >= CMD_SPLIT_TAB_BASE && id < CMD_SPLIT_TAB_BASE + 500) {
+            int index = id - CMD_SPLIT_TAB_BASE;
+            if (index >= 0 && index < (int)tabs_.size() && index != active_) {
+                if (!ConfirmSaveNotes(tabs_[(size_t)index].view.get())) return;
+                SetSplitPath(tabs_[(size_t)index].path);
+            }
+            return;
+        }
         if ((id >= CMD_ENC_AUTO && id <= CMD_ENC_REPAIR) ||
             (id >= CMD_LANG_AUTO && id <= CMD_LANG_WESTERN)) {
             if (!EncodingApplies()) return;
@@ -3356,6 +3426,23 @@ private:
             }
             break;
         case CMD_SPLIT: ToggleSplit(); break;
+        case CMD_SPLIT_MENU: ShowSplitMenu(); break;
+        case CMD_SPLIT_CURRENT:
+            if (!split_) {
+                if (active_ >= 0 && ActiveView() && ActiveView()->Doc()) ToggleSplit();
+            } else if (splitPinned_) {
+                splitPinned_ = false;
+                splitTargetPath_.clear();
+                splitPath_.clear();
+                UpdateSplitContent();
+                LayoutChildren();
+                InvalidateChrome();
+            }
+            break;
+        case CMD_SPLIT_CHOOSE: OpenSplitFileDialog(); break;
+        case CMD_READ_ALOUD: StartSpeech(); break;
+        case CMD_SPEECH_PAUSE: ToggleSpeechPause(); break;
+        case CMD_SPEECH_STOP: StopSpeech(); break;
         case CMD_PRESENT: TogglePresentation(); break;
         case CMD_RELOAD: if (!ActivePath().empty()) Reload(false); break;
         case CMD_CLOSE_TAB: CloseCurrentTab(); break;
@@ -3647,6 +3734,7 @@ private:
             if (DocView* v = ActiveView()) v->FocusView();
             return;
         }
+        if (speech_.Speaking()) StopSpeech();
         RememberTabPosition(active_);
         bool reloadAfter = false;
         if (index >= 0) {
@@ -3779,6 +3867,7 @@ private:
         if (index < 0 || index >= (int)tabs_.size()) return;
         if (!ConfirmEndEdit(tabs_[(size_t)index].view.get())) return;
         if (!ConfirmSaveNotes(tabs_[(size_t)index].view.get())) return;
+        if (index == active_ && speech_.Speaking()) StopSpeech();
         RememberTabPosition(index);
         int old = active_;
         DestroyWindow(tabs_[(size_t)index].view->hwnd());
@@ -4348,14 +4437,30 @@ private:
         }
     }
 
+    bool EnsureSplitView() {
+        if (splitView_) return true;
+        auto view = std::make_unique<DocView>();
+        view->SetSettings(&settings_);
+        if (!view->Create(hwnd_, 300)) return false;
+        view->ApplyTheme(settings_.theme);
+        view->SetWheelStep(settings_.wheelStep);
+        view->SetZoom(settings_.zoom);
+        view->SetFontScale(settings_.fontScale);
+        view->SetContentWidth(settings_.contentWidth);
+        WireView(view.get(), false);
+        splitView_ = std::move(view);
+        return true;
+    }
+
     void UpdateSplitContent() {
         if (!split_ || !splitView_) return;
-        std::wstring path = ActivePath();
+        std::wstring path = splitPinned_ ? splitTargetPath_ : ActivePath();
         if (path.empty()) {
             splitView_->ClearDocument();
+            splitPath_.clear();
             return;
         }
-        if (_wcsicmp(splitPath_.c_str(), path.c_str()) == 0) return;
+        if (_wcsicmp(splitPath_.c_str(), path.c_str()) == 0 && splitView_->Doc()) return;
         std::wstring err;
         TextEncoding encoding = TextEncoding::Auto;
         DocLanguage language = settings_.documentLanguage;
@@ -4370,33 +4475,106 @@ private:
         splitPath_ = path;
     }
 
-    void ToggleSplit() {
-        if (active_ < 0 || !ActiveView() || !ActiveView()->Doc()) return;
-        split_ = !split_;
-        if (split_ && !splitView_) {
-            auto view = std::make_unique<DocView>();
-            view->SetSettings(&settings_);
-            if (!view->Create(hwnd_, 300)) {
-                split_ = false;
-                return;
-            }
-            view->ApplyTheme(settings_.theme);
-            view->SetWheelStep(settings_.wheelStep);
-            view->SetZoom(settings_.zoom);
-            view->SetFontScale(settings_.fontScale);
-            view->SetContentWidth(settings_.contentWidth);
-            WireView(view.get(), false);
-            splitView_ = std::move(view);
-        }
-        if (split_) {
-            splitPath_.clear();
-            UpdateSplitContent();
-        } else if (splitView_) {
-            splitView_->ClearDocument();
-            splitPath_.clear();
-        }
+    void SetSplitPath(const std::wstring& path) {
+        if (path.empty()) return;
+        if (!EnsureSplitView()) return;
+        splitPinned_ = true;
+        splitTargetPath_ = path;
+        splitPath_.clear();
+        split_ = true;
+        focusedPane_ = 0;
+        UpdateSplitContent();
         LayoutChildren();
         InvalidateChrome();
+    }
+
+    void ToggleSplit() {
+        if (split_) {
+            split_ = false;
+            focusedPane_ = 0;
+            if (splitView_) splitView_->ClearDocument();
+            splitPath_.clear();
+            splitPinned_ = false;
+            splitTargetPath_.clear();
+            LayoutChildren();
+            InvalidateChrome();
+            return;
+        }
+        if (active_ < 0 || !ActiveView() || !ActiveView()->Doc()) return;
+        if (!EnsureSplitView()) return;
+        split_ = true;
+        splitPinned_ = false;
+        focusedPane_ = 0;
+        splitTargetPath_.clear();
+        splitPath_.clear();
+        UpdateSplitContent();
+        LayoutChildren();
+        InvalidateChrome();
+    }
+
+    void OpenSplitFileDialog() {
+        wchar_t file[32768] = L"";
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        std::wstring filter = TranslateUi(L"所有支持的文件") + L'\0' +
+            L"*.md;*.markdown;*.mdown;*.mkd;*.mdx;*.json;*.jsonc;*.ipynb;*.csv;*.tsv;*.txt;*.log;*.yml;*.yaml;*.xml;*.ini;*.toml;*.doc;*.docx;*.xls;*.xlsx;*.pdf;*.zip;*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.webp\0" +
+            L"Markdown\0*.md;*.markdown;*.mdown;*.mkd;*.mdx\0" +
+            L"JSON / Notebook\0*.json;*.jsonc;*.geojson;*.webmanifest;*.ipynb\0" +
+            TranslateUi(L"表格") + L"\0*.csv;*.tsv;*.xls;*.xlsx\0" +
+            L"Word\0*.doc;*.docx\0" +
+            L"PDF\0*.pdf\0" +
+            L"ZIP\0*.zip\0" +
+            TranslateUi(L"图片") + L"\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.ico;*.webp\0" +
+            TranslateUi(L"纯文本") + L"\0*.txt;*.log;*.yml;*.yaml;*.xml;*.ini;*.toml\0" +
+            TranslateUi(L"所有文件") + L"\0*.*\0" + L'\0';
+        std::wstring dialogTitle = TranslateUi(L"选择右侧分屏文档 - LitheMD");
+        ofn.lpstrFilter = filter.c_str();
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = 32768;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+        ofn.lpstrTitle = dialogTitle.c_str();
+        if (GetOpenFileNameW(&ofn)) SetSplitPath(file);
+    }
+
+    void ShowSplitMenu() {
+        UpdateUiTargets();
+        RECT anchor{};
+        bool found = false;
+        UINT dpi = GetDpiForWindow(hwnd_);
+        float scale = dpi ? dpi / 96.0f : 1.0f;
+        POINT origin{ 0, 0 };
+        ClientToScreen(hwnd_, &origin);
+        for (auto& b : buttons_) {
+            if (b.cmd != CMD_SPLIT_MENU) continue;
+            anchor.left = origin.x + (LONG)std::lround(b.rect.x * scale);
+            anchor.top = origin.y + (LONG)std::lround(b.rect.y * scale);
+            anchor.right = origin.x + (LONG)std::lround((b.rect.x + b.rect.w) * scale);
+            anchor.bottom = origin.y + (LONG)std::lround((b.rect.y + b.rect.h) * scale);
+            found = true;
+            break;
+        }
+        if (!found) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            anchor = { pt.x - 8, pt.y - 8, pt.x + 8, pt.y + 8 };
+        }
+        std::vector<lithemd::ui::FlyoutItem> items;
+        if (split_) items.push_back({ CMD_SPLIT, TranslateUi(L"关闭分屏"), true });
+        items.push_back({ CMD_SPLIT_CURRENT,
+            std::wstring(split_ && !splitPinned_ ? L"✓ " : L"   ") + TranslateUi(L"并排当前文档"), true });
+        items.push_back({ CMD_SPLIT_CHOOSE, TranslateUi(L"选择右侧文档…"), true });
+        bool anyTab = false;
+        for (int i = 0; i < (int)tabs_.size(); i++) {
+            if (i == active_) continue;
+            if (!anyTab) { items.push_back({ 0, L"", true }); anyTab = true; }
+            items.push_back({ CMD_SPLIT_TAB_BASE + i,
+                std::wstring(split_ && splitPinned_ &&
+                    _wcsicmp(splitTargetPath_.c_str(), tabs_[(size_t)i].path.c_str()) == 0 ? L"✓ " : L"   ") +
+                TranslateUi(L"右侧打开：") + TabTitle(tabs_[(size_t)i]), true });
+        }
+        int command = lithemd::ui::ShowFlyout(hwnd_, settings_.theme, anchor, items);
+        if (command > 0) Command(command);
     }
 
     void TogglePresentation() {
@@ -4812,6 +4990,15 @@ private:
         if (view && (view->CanEdit() || view->IsEditing())) {
             addRight(CMD_EDIT, 58, view->IsEditing() ? L"完成" : L"编辑", L"", view->IsEditing(),
                      true, 25);
+        }
+        if (active_ >= 0 && view && view->Doc())
+            addRight(CMD_SPLIT_MENU, 70, L"分屏", L"", split_, true, 45, true);
+        if (speech_.Speaking()) {
+            addRight(CMD_SPEECH_STOP, 62, L"停止", L"\uE71A", false, true, 61);
+            addRight(CMD_SPEECH_PAUSE, 66, speech_.Paused() ? L"继续" : L"暂停",
+                     speech_.Paused() ? L"\uE768" : L"\uE769", false, true, 62);
+        } else if (view && view->CanReadText() && !editing) {
+            addRight(CMD_READ_ALOUD, 70, L"朗读", L"\uE767", false, true, 62);
         }
         if (view && view->SupportsPagedReading() && !editing) {
             int current = view->CurrentPageNumber();
@@ -5344,8 +5531,13 @@ private:
     ReadingPositions positions_;
     std::wstring positionsPath_;
     bool split_ = false;
+    bool splitPinned_ = false;
     std::unique_ptr<DocView> splitView_;
     std::wstring splitPath_;
+    std::wstring splitTargetPath_;
+    SpeechReader speech_;
+    UINT_PTR speechTimer_ = 0;
+    int focusedPane_ = 0;
     bool presentation_ = false;
     DWORD savedStyle_ = 0;
     WINDOWPLACEMENT savedPlacement_{};

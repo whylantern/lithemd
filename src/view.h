@@ -53,6 +53,7 @@ struct DocViewEvents {
     std::function<void(uint64_t)> documentSaved;
     std::function<void()> editStateChanged;
     std::function<void(int, int)> editCaretChanged;
+    std::function<void()> focused;
 };
 
 struct InkPoint {
@@ -117,6 +118,7 @@ public:
     void SetSettings(Settings* settings);
     void ApplyTheme(const std::wstring& theme);
     void SetZoom(double zoom);
+    void SetZoomAt(double zoom, float sx, float sy);
     void SetFontScale(double scale);
     void SetContentWidth(int width);
     void SetWheelStep(int step);
@@ -163,6 +165,11 @@ public:
     double ScrollFraction() const;
     void RestoreScrollFraction(double fraction);
     void CopySelection();
+    bool HasTextSelection() const;
+    std::wstring SelectedText() const;
+    void SelectAllText();
+    bool CanReadText() const;
+    std::wstring SpeechText();
     void ScrollBy(float dx, float dy);
     void ScrollPage(int dir);
     void ScrollHome();
@@ -283,6 +290,13 @@ private:
     POINT gestureLast_{};
     ULONGLONG gestureZoomStart_ = 0;
     double gestureZoomBase_ = 1.0;
+    bool gestureInertia_ = false;
+    float gestureVelX_ = 0;
+    float gestureVelY_ = 0;
+    ULONGLONG gestureLastTick_ = 0;
+    UINT_PTR gestureTimer_ = 0;
+    void AdvanceGestureInertia();
+    void StopGestureInertia();
     float heightDip() const;
 
     int hoverCellRow_ = -1;
@@ -447,6 +461,7 @@ private:
         bool dragging = false;
         bool moved = false;
         bool paged = false;
+        int linear = 0; // 0 rich/paged, 1 source, 2 json tree, 3 grid
         int ab = 0, ap = 0, fb = 0, fp = 0;
         int apage = -1, achar = 0, fpage = -1, fchar = 0;
         float downX = 0, downY = 0;
@@ -671,6 +686,11 @@ private:
     void OpenCommentForSelection();
     bool ReadSelDocHit(float sx, float sy, int& block, int& pos, float& cx, float& cy) const;
     bool ReadSelPageHit(float sx, float sy, int& page, int& ch, float& cx, float& cy);
+    bool ReadSelLinearHit(float sx, float sy, int& row, int& col);
+    bool ReadSelLinearRects(std::vector<DRect>& rects) const;
+    std::wstring ReadSelLinearText() const;
+    std::wstring JsonRowText(int row) const;
+    void SelectAllRichText();
     bool ReadSelDocRects(std::vector<DRect>& rects) const;
     bool ReadSelPageRects(int page, std::vector<DRect>& rects);
     bool ReadSelBounds(DRect& bounds);

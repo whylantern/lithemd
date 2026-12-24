@@ -6,6 +6,7 @@
 #include "ui/editor_pane.h"
 #include "ui/ui_anim.h"
 #include "ui/ui_tokens.h"
+#include "i18n.h"
 #include "platform/win32/file_atomic.h"
 #include "platform/win32/legacy_codec.h"
 #include <algorithm>
@@ -153,6 +154,7 @@ DocView::~DocView() {
     if (panTimerResolution_) { timeEndPeriod(1); panTimerResolution_ = false; }
     if (hwnd_) KillTimer(hwnd_, 3);
     if (hwnd_ && hoverTimer_) KillTimer(hwnd_, 4);
+    if (hwnd_ && gestureTimer_) KillTimer(hwnd_, 6);
     if (findEdit_) DestroyWindow(findEdit_);
     if (findEditFont_) DeleteObject(findEditFont_);
     if (findEditBrush_) DeleteObject(findEditBrush_);
@@ -329,6 +331,43 @@ void DocView::SetZoom(double zoom) {
     if (events_.statusChanged) events_.statusChanged();
 }
 
+void DocView::SetZoomAt(double zoom, float sx, float sy) {
+    double next = std::clamp(zoom, 0.6, 2.5);
+    if (std::abs(next - zoom_) < 0.0005) return;
+    if (paged_) {
+        int page = -1;
+        float nx = 0.5f, ny = 0.5f;
+        for (int i = 0; i < PageCount(); i++) {
+            float x = 0, y = 0, w = 0, h = 0;
+            if (!PageRect(i, x, y, w, h)) continue;
+            if (sx >= x && sx <= x + w && sy >= y && sy <= y + h) {
+                page = i;
+                nx = w > 0.5f ? std::clamp((sx - x) / w, 0.0f, 1.0f) : 0.5f;
+                ny = h > 0.5f ? std::clamp((sy - y) / h, 0.0f, 1.0f) : 0.5f;
+                break;
+            }
+        }
+        SetZoom(next);
+        if (page >= 0) {
+            PagedGeometry g = ComputePagedGeometry(PageWidth());
+            if (g.valid && page < (int)g.pages.size()) {
+                const auto& pr = g.pages[(size_t)page].rect;
+                scrollX_ = std::max(0.0f, pr.x + pr.w * nx - sx);
+                scrollY_ = std::max(0.0f, pr.y + pr.h * ny - sy);
+                UpdateScrollPosition();
+            }
+        }
+        return;
+    }
+    double old = zoom_ > 0.001 ? zoom_ : 1.0;
+    float contentX = (scrollX_ + sx) / (float)old;
+    float contentY = (scrollY_ + sy) / (float)old;
+    SetZoom(next);
+    scrollX_ = std::max(0.0f, contentX * (float)zoom_ - sx);
+    scrollY_ = std::max(0.0f, contentY * (float)zoom_ - sy);
+    UpdateScrollPosition();
+}
+
 void DocView::SetFontScale(double scale) {
     double next = std::clamp(scale, Settings::MinFontScale, Settings::MaxFontScale);
     if (std::abs(next - fontScale_) < 0.001) return;
@@ -461,6 +500,8 @@ void DocView::ClearDocument() {
 
 void DocView::SetDocument(std::unique_ptr<Document> doc, bool preserveScroll, bool preserveInk) {
     if (middlePan_) EndMiddlePan();
+    StopGestureInertia();
+    ReadSelClear();
     CancelInkAutoShape();
     ResetFindState();
     pageFitMode_ = DocView::PageFitMode::Free;
@@ -838,6 +879,8 @@ void DocView::SetSource(bool source) {
     // Plain text and source-code documents only have a source view. Without
     // this guard Ctrl+1 would switch to an empty rendered view.
     if (!source && doc_->kind == DocKind::Text) return;
+    StopGestureInertia();
+    ReadSelClear();
     inkHover_ = 0;
     ClearHoverAnim();
     inkButtons_.clear();
@@ -2625,7 +2668,7 @@ bool DocView::ReadSelPageHit(float sx, float sy, int& page, int& ch, float& cx, 
 
 bool DocView::ReadSelDocRects(std::vector<DRect>& rects) const {
     rects.clear();
-    if (!readSel_.active || readSel_.paged || !doc_ || !layout_) return false;
+    if (!readSel_.active || readSel_.paged || readSel_.linear || !doc_ || !layout_) return false;
     int b0 = readSel_.ab, b1 = readSel_.fb, p0 = readSel_.ap, p1 = readSel_.fp;
     if (b0 > b1 || (b0 == b1 && p0 > p1)) {
         std::swap(b0, b1); std::swap(p0, p1);
@@ -2710,7 +2753,10 @@ bool DocView::ReadSelBounds(DRect& bounds) {
         x0 = std::min(x0, r.x); y0 = std::min(y0, r.y);
         x1 = std::max(x1, r.x + r.w); y1 = std::max(y1, r.y + r.h);
     };
-    if (readSel_.paged) {
+    if (readSel_.linear) {
+        if (ReadSelLinearRects(rects))
+            for (auto& r : rects) include(r);
+    } else if (readSel_.paged) {
         int pa = readSel_.apage, pb = readSel_.fpage;
         if (pa > pb) std::swap(pa, pb);
         for (int p = pa; p <= pb; p++) {
@@ -2728,6 +2774,7 @@ bool DocView::ReadSelBounds(DRect& bounds) {
 std::wstring DocView::ReadSelText() const {
     std::wstring out;
     if (!readSel_.active) return out;
+    if (readSel_.linear) return ReadSelLinearText();
     if (readSel_.paged) {
         if (!paged_) return out;
         int pa = readSel_.apage, pb = readSel_.fpage;
@@ -2764,6 +2811,27 @@ std::wstring DocView::ReadSelText() const {
     return out;
 }
 
+void DocView::SelectAllRichText() {
+    if (!doc_) return;
+    if (!layout_ || layoutDirty_) RelayoutIfNeeded();
+    if (!layout_) return;
+    int first = -1, last = -1, lastLen = 0;
+    for (auto& item : layout_->items) {
+        if (!item.main.layout || item.main.text.empty()) continue;
+        int b = (int)(item.block - doc_->blocks.data());
+        if (first < 0) first = b;
+        last = b;
+        lastLen = (int)item.main.text.size();
+    }
+    if (first < 0) return;
+    readSel_.active = readSel_.moved = true;
+    readSel_.paged = false;
+    readSel_.linear = 0;
+    readSel_.ab = first; readSel_.ap = 0;
+    readSel_.fb = last; readSel_.fp = lastLen;
+    InvalidateAll();
+}
+
 void DocView::ReadSelClear() {
     readSel_ = ReadSelState{};
     readBarButtons_.clear();
@@ -2774,7 +2842,23 @@ void DocView::ReadSelBegin(float sx, float sy) {
     ReadSelClear();
     readSel_.downX = sx;
     readSel_.downY = sy;
-    if (doc_ && paged_) {
+    bool wantLinear = sourceMode_ ||
+                      (doc_ && (doc_->kind == DocKind::Json || doc_->kind == DocKind::Csv ||
+                                doc_->kind == DocKind::Xlsx || doc_->kind == DocKind::Xls));
+    if (wantLinear) {
+        int row = 0, col = 0;
+        if (!ReadSelLinearHit(sx, sy, row, col)) return;
+        readSel_.active = true;
+        readSel_.paged = false;
+        readSel_.dragging = true;
+        readSel_.linear = sourceMode_ ? 1 : (doc_->kind == DocKind::Json ? 2 : 3);
+        readSel_.ab = readSel_.fb = row;
+        readSel_.ap = readSel_.fp = col;
+        if (readSel_.linear == 3) {
+            selectedRow_ = row;
+            selectedCol_ = col;
+        }
+    } else if (doc_ && paged_) {
         int page = -1, ch = 0; float cx = 0, cy = 0;
         if (!ReadSelPageHit(sx, sy, page, ch, cx, cy)) return;
         readSel_.active = true;
@@ -2801,7 +2885,18 @@ void DocView::ReadSelUpdate(float sx, float sy) {
     if (!readSel_.moved) return;
     int block = 0, pos = 0, page = 0, ch = 0;
     float cx = 0, cy = 0;
-    if (readSel_.paged) {
+    if (readSel_.linear) {
+        int row = 0, col = 0;
+        if (ReadSelLinearHit(sx, sy, row, col) && (readSel_.fb != row || readSel_.fp != col)) {
+            readSel_.fb = row;
+            readSel_.fp = col;
+            if (readSel_.linear == 3) {
+                selectedRow_ = row;
+                selectedCol_ = col;
+            }
+            InvalidateAll();
+        }
+    } else if (readSel_.paged) {
         if (ReadSelPageHit(sx, sy, page, ch, cx, cy) && paged_ && page >= 0 && page < paged_->PageCount()) {
             if (readSel_.fpage != page || readSel_.fchar != ch) {
                 readSel_.fpage = page; readSel_.fchar = ch;
@@ -2825,7 +2920,7 @@ void DocView::ReadSelFinish() {
 }
 
 void DocView::ReadSelApplyHighlight(bool comment) {
-    if (!readSel_.active || !readSel_.moved) return;
+    if (!readSel_.active || !readSel_.moved || readSel_.linear) return;
     InkPushUndo();
     int firstKind = 0, firstId = 0;
     float firstX = 0, firstY = 0;
@@ -2913,7 +3008,9 @@ void DocView::PaintReadSelection(Canvas& c) {
     readBarRect_ = DRect{};
     if (!readSel_.active || !readSel_.moved || exporting_) return;
     std::vector<DRect> rects;
-    if (readSel_.paged) {
+    if (readSel_.linear) {
+        ReadSelLinearRects(rects);
+    } else if (readSel_.paged) {
         int pa = readSel_.apage, pb = readSel_.fpage;
         if (pa > pb) std::swap(pa, pb);
         for (int p = pa; p <= pb; p++) {
@@ -2935,10 +3032,24 @@ void DocView::PaintReadSelection(Canvas& c) {
         x1 = std::max(x1, r.x + r.w); y1 = std::max(y1, r.y + r.h);
     }
     const float viewW = c.widthDip(), viewH = c.heightDip();
-    const wchar_t* labels[4] = { L"高亮", L"评论", L"复制", L"关闭" };
-    const int actions[4] = { READ_ACT_HIGHLIGHT, READ_ACT_COMMENT, READ_ACT_COPY, READ_ACT_CLOSE };
+    std::wstring labelText[4] = {
+        TranslateUi(L"高亮"), TranslateUi(L"评论"), TranslateUi(L"复制"), TranslateUi(L"关闭")
+    };
+    const wchar_t* labels[4] = { labelText[0].c_str(), labelText[1].c_str(),
+                                 labelText[2].c_str(), labelText[3].c_str() };
+    int actions[4] = { READ_ACT_HIGHLIGHT, READ_ACT_COMMENT, READ_ACT_COPY, READ_ACT_CLOSE };
+    int actionCount = 4;
+    if (readSel_.linear) {
+        labelText[0] = TranslateUi(L"复制");
+        labelText[1] = TranslateUi(L"关闭");
+        labels[0] = labelText[0].c_str();
+        labels[1] = labelText[1].c_str();
+        actions[0] = READ_ACT_COPY;
+        actions[1] = READ_ACT_CLOSE;
+        actionCount = 2;
+    }
     const float padX = 8.0f, padY = 5.0f, btnW = 52.0f, btnH = 32.0f, gap = 4.0f;
-    float barW = padX * 2.0f + 4.0f * btnW + 3.0f * gap;
+    float barW = padX * 2.0f + (float)actionCount * btnW + (float)(actionCount - 1) * gap;
     float barH = padY * 2.0f + btnH;
     float bx = std::clamp((x0 + x1) * 0.5f - barW * 0.5f, 8.0f, std::max(8.0f, viewW - barW - 8.0f));
     float by = y1 + 10.0f;
@@ -2949,7 +3060,7 @@ void DocView::PaintReadSelection(Canvas& c) {
     c.FillRect(bx, by, barW, 1.0f, p.border);
     c.FillRect(bx, by + barH - 1.0f, barW, 1.0f, p.border);
     float cx = bx + padX, cy = by + padY;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < actionCount; i++) {
         DRect r{ cx, cy, btnW, btnH };
         Color fill = (i == 0) ? p.accent : p.surfaceAlt;
         c.FillRect(r.x, r.y, r.w, r.h, fill);
@@ -3167,6 +3278,21 @@ void DocView::PaintGrid(Canvas& c) {
     int cols = MaxCols(sheet);
     float tabH = (!exporting_ && doc_->grid.sheets.size() > 1) ? 30 * z : 0;
     float bodyH = c.heightDip() - tabH;
+    auto cellSelected = [&](int r, int col) {
+        if (readSel_.active && readSel_.linear == 3) {
+            int r0 = std::min(readSel_.ab, readSel_.fb), r1 = std::max(readSel_.ab, readSel_.fb);
+            int c0 = std::min(readSel_.ap, readSel_.fp), c1 = std::max(readSel_.ap, readSel_.fp);
+            return r >= r0 && r <= r1 && col >= c0 && col <= c1;
+        }
+        return selectedRow_ == r && selectedCol_ == col;
+    };
+    auto rowSelected = [&](int r) {
+        if (readSel_.active && readSel_.linear == 3) {
+            int r0 = std::min(readSel_.ab, readSel_.fb), r1 = std::max(readSel_.ab, readSel_.fb);
+            return r >= r0 && r <= r1;
+        }
+        return selectedRow_ == r;
+    };
     c.FillRect(0, 0, c.widthDip(), c.heightDip(), p.bg);
     c.PushClip(numW, 0, c.widthDip() - numW, headerH);
     float x = numW - scrollX_;
@@ -3192,7 +3318,7 @@ void DocView::PaintGrid(Canvas& c) {
             float cw = col < (int)grid_.colWidths[s].size() ? grid_.colWidths[s][col] * z : 84 * z;
             if (cx + cw < numW) { cx += cw; continue; }
             if (cx > c.widthDip()) break;
-            bool sel = selectedRow_ == (int)r && selectedCol_ == col;
+            bool sel = cellSelected((int)r, col);
             if (sel) c.FillRect(cx, y, cw, rh, p.selection);
             c.StrokeRect(cx, y, cw, rh, p.border, 1);
             c.DrawText(CellString(sheet, (int)r, col), cx + 8 * z, y, cw - 16 * z, rh, 12.5f * z, p.fg, false, false,
@@ -3210,7 +3336,7 @@ void DocView::PaintGrid(Canvas& c) {
     for (size_t r = 1; r < sheet.rows.size(); r++) {
         float rh = r < grid_.rowHeights[s].size() ? grid_.rowHeights[s][r] * z : 27 * z;
         if (ry + rh >= headerH && ry <= bodyH) {
-            bool sel = selectedRow_ == (int)r;
+            bool sel = rowSelected((int)r);
             c.DrawText(std::to_wstring(r), 4, ry, numW - 10, rh, 11.5f * z,
                        sel ? p.accent : p.muted, sel, false,
                        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
@@ -3656,7 +3782,35 @@ void DocView::EndMiddlePan() {
     InvalidateAll();
 }
 
+void DocView::StopGestureInertia() {
+    gestureInertia_ = false;
+    gestureVelX_ = gestureVelY_ = 0;
+    if (gestureTimer_) {
+        KillTimer(hwnd_, 6);
+        gestureTimer_ = 0;
+    }
+}
+
+void DocView::AdvanceGestureInertia() {
+    if (!gestureInertia_) return;
+    ULONGLONG now = GetTickCount64();
+    float dt = (now - gestureLastTick_) / 1000.0f;
+    if (dt < 0.008f) return;
+    gestureLastTick_ = now;
+    dt = Clampf(dt, 0.008f, 0.05f);
+    if (!scrollMetricsValid_) UpdateScrollBars();
+    scrollX_ = std::max(0.0f, std::min(scrollMaxX_, scrollX_ + gestureVelX_ * dt));
+    scrollY_ = std::max(0.0f, std::min(scrollMaxY_, scrollY_ + gestureVelY_ * dt));
+    float decay = std::exp(-dt * 4.2f);
+    gestureVelX_ *= decay;
+    gestureVelY_ *= decay;
+    if (std::abs(gestureVelX_) < 12.0f && std::abs(gestureVelY_) < 12.0f)
+        StopGestureInertia();
+    UpdateScrollPosition();
+}
+
 void DocView::OnMouseDown(int px, int py, bool ctrl) {
+    StopGestureInertia();
     float scale = GetDpiForWindow(hwnd_) / 96.0f;
     float x = px / scale, y = py / scale;
     if (!exporting_ && findVisible_ && HandleFindClick(x, y)) return;
@@ -3902,6 +4056,7 @@ void DocView::OnMouseDown(int px, int py, bool ctrl) {
                     grid_.sheet = (int)i;
                     scrollX_ = scrollY_ = 0;
                     selectedRow_ = selectedCol_ = -1;
+                    ReadSelClear();
                     hoverGridColSep_ = hoverGridRowSep_ = -1;
                     UpdateScrollBars();
                     InvalidateAll();
@@ -3958,28 +4113,59 @@ void DocView::OnMouseDown(int px, int py, bool ctrl) {
                 ry += rh;
             }
             if (col >= 0 && row >= 0) {
+                ReadSelClear();
+                readSel_.active = true;
+                readSel_.dragging = true;
+                readSel_.linear = 3;
+                readSel_.downX = x;
+                readSel_.downY = y;
+                readSel_.ab = readSel_.fb = row;
+                readSel_.ap = readSel_.fp = col;
                 selectedRow_ = row;
                 selectedCol_ = col;
+                SetCapture(hwnd_);
                 InvalidateAll();
             }
         }
         return;
     }
-    if (m == Mode::Json && json_.built) {
+    if (m == Mode::Source) {
+        ReadSelBegin(x, y);
+        if (!readSel_.active) {
+            ReadSelClear();
+            InvalidateAll();
+        }
+        return;
+    }
+    if (m == Mode::Json) {
+        if (!json_.built) BuildJson();
         float z = (float)zoom_;
         int row = (int)((y - 16 + scrollY_) / (24 * z));
         if (row >= 0 && row < (int)json_.rows.size()) {
             auto& jr = json_.rows[(size_t)row];
-            if (jr.container && !jr.closing && jr.node) {
+            float x0 = 16 + jr.depth * 18 * z - scrollX_;
+            bool arrowHit = jr.container && !jr.closing && jr.node &&
+                            x >= x0 - 6 && x <= x0 + 18 * z;
+            if (arrowHit) {
                 if (json_.collapsed.count(jr.node)) json_.collapsed.erase(jr.node);
                 else json_.collapsed.insert(jr.node);
                 json_.built = false;
                 json_.rows.clear();
+                ReadSelClear();
                 BuildJson();
                 UpdateScrollBars();
                 InvalidateAll();
+                return;
             }
+            ReadSelBegin(x, y);
+            if (!readSel_.active) {
+                ReadSelClear();
+                InvalidateAll();
+            }
+            return;
         }
+        ReadSelClear();
+        InvalidateAll();
         return;
     }
     if (m == Mode::Document && doc_ && layout_) {
@@ -4331,6 +4517,7 @@ void DocView::OnMouseWheel(int delta, bool ctrl, bool shift, float x, float y) {
     if (inkEdit_) InkCommitText();
     if (readSel_.active || readSel_.dragging) ReadSelClear();
     if (middlePan_) EndMiddlePan();
+    StopGestureInertia();
     copyHover_.active = false;
     hoverGridColSep_ = hoverGridRowSep_ = -1;
     ClearCopyFeedback();
@@ -4414,6 +4601,10 @@ void DocView::OnKeyDown(WPARAM key) {
         return;
     }
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (!inkMode_ && ctrl && key == 'A' && !editor_) {
+        SelectAllText();
+        return;
+    }
     if (inkMode_ && ctrl && (key == 'A' || key == 'D')) {
         if (key == 'A') {
             inkSelection_.clear();
@@ -4458,6 +4649,11 @@ void DocView::OnKeyDown(WPARAM key) {
 
 void DocView::OnCopy() {
     if (!doc_) return;
+    if (readSel_.active && readSel_.moved) {
+        std::wstring selected = ReadSelText();
+        if (!selected.empty()) SetClipboardText(hwnd_, selected);
+        return;
+    }
     if (doc_->kind == DocKind::Csv || doc_->kind == DocKind::Xlsx || doc_->kind == DocKind::Xls) {
         if (!doc_->grid.sheets.empty() && selectedRow_ >= 0 && selectedCol_ >= 0) {
             int s = std::min(grid_.sheet, (int)doc_->grid.sheets.size() - 1);
@@ -4578,6 +4774,7 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateAll();
         return 0;
     case WM_SETFOCUS:
+        if (events_.focused) events_.focused();
         if (editor_) {
             editor_->FocusEditor();
             return 0;
@@ -4655,6 +4852,8 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1 && middlePan_) {
             copyHover_.active = false;
             AdvanceMiddlePan();
+        } else if (wp == 6) {
+            AdvanceGestureInertia();
         } else if (wp == 2) {
             copyDone_ = false;
             copyPressed_ = false;
@@ -4705,9 +4904,12 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         // Edge-like touch reading: one-finger pan + two-finger pinch zoom.
         GESTURECONFIG gc[2]{};
         gc[0].dwID = GID_PAN;
+        // Use the system gesture recognizer for pan and pinch, but drive
+        // touch inertia ourselves so it shares the same clamp/animation path
+        // as middle-button auto-scroll and stops immediately at document ends.
         gc[0].dwWant = GC_PAN_WITH_SINGLE_FINGER_VERTICALLY |
                        GC_PAN_WITH_SINGLE_FINGER_HORIZONTALLY |
-                       GC_PAN_WITH_GUTTER | GC_PAN_WITH_INERTIA;
+                       GC_PAN_WITH_GUTTER;
         gc[0].dwBlock = 0;
         gc[1].dwID = GID_ZOOM;
         gc[1].dwWant = GC_ZOOM;
@@ -4721,32 +4923,61 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (!GetGestureInfo((HGESTUREINFO)lp, &gi)) break;
         bool handled = false;
         if (gi.dwID == GID_PAN && !inkMode_ && !inkDrawing_ && !editor_) {
+            ULONGLONG now = GetTickCount64();
             if (gi.dwFlags & GF_BEGIN) {
+                StopGestureInertia();
+                if (readSel_.active || readSel_.dragging) ReadSelClear();
                 gesturePanning_ = true;
                 gestureLast_.x = gi.ptsLocation.x;
                 gestureLast_.y = gi.ptsLocation.y;
+                gestureLastTick_ = now;
+                gestureVelX_ = gestureVelY_ = 0;
             } else if (gesturePanning_) {
                 long dx = (long)gi.ptsLocation.x - gestureLast_.x;
                 long dy = (long)gi.ptsLocation.y - gestureLast_.y;
                 gestureLast_.x = gi.ptsLocation.x;
                 gestureLast_.y = gi.ptsLocation.y;
+                float scale = GetDpiForWindow(hwnd_) / 96.0f;
+                if (scale <= 0.01f) scale = 1.0f;
+                float fdx = -(float)dx / scale;
+                float fdy = -(float)dy / scale;
                 if (!(gi.dwFlags & GF_END)) {
-                    float scale = GetDpiForWindow(hwnd_) / 96.0f;
-                    if (scale <= 0.01f) scale = 1.0f;
-                    ScrollBy(-(float)dx / scale, -(float)dy / scale);
+                    ScrollBy(fdx, fdy);
+                    float dt = (now > gestureLastTick_) ? (now - gestureLastTick_) / 1000.0f : 0.012f;
+                    dt = Clampf(dt, 0.008f, 0.05f);
+                    gestureVelX_ = gestureVelX_ * 0.35f + (fdx / dt) * 0.65f;
+                    gestureVelY_ = gestureVelY_ * 0.35f + (fdy / dt) * 0.65f;
+                    gestureLastTick_ = now;
                 }
             }
-            if (gi.dwFlags & GF_END) gesturePanning_ = false;
+            if (gi.dwFlags & GF_END) {
+                gesturePanning_ = false;
+                if (!gestureInertia_ &&
+                    (std::abs(gestureVelX_) > 45.0f || std::abs(gestureVelY_) > 45.0f)) {
+                    gestureInertia_ = true;
+                    gestureLastTick_ = now;
+                    if (!gestureTimer_) gestureTimer_ = 6;
+                    SetTimer(hwnd_, 6, 10, nullptr);
+                }
+            }
             handled = true;
         } else if (gi.dwID == GID_ZOOM && doc_ && !editor_) {
             ULONGLONG dist = gi.ullArguments;
             if (gi.dwFlags & GF_BEGIN) {
+                StopGestureInertia();
+                if (gesturePanning_) gesturePanning_ = false;
                 gestureZoomStart_ = dist;
                 gestureZoomBase_ = zoom_;
             } else if (gestureZoomStart_ > 0 && dist > 0) {
                 double factor = (double)dist / (double)gestureZoomStart_;
                 double next = std::clamp(gestureZoomBase_ * factor, 0.6, 2.5);
-                if (std::abs(next - zoom_) > 0.004) SetZoom(next);
+                if (std::abs(next - zoom_) > 0.004) {
+                    float scale = GetDpiForWindow(hwnd_) / 96.0f;
+                    if (scale <= 0.01f) scale = 1.0f;
+                    POINT pt{ gi.ptsLocation.x, gi.ptsLocation.y };
+                    ScreenToClient(hwnd_, &pt);
+                    SetZoomAt(next, pt.x / scale, pt.y / scale);
+                }
             }
             handled = true;
         }
