@@ -155,6 +155,7 @@ DocView::~DocView() {
     if (hwnd_) KillTimer(hwnd_, 3);
     if (hwnd_ && hoverTimer_) KillTimer(hwnd_, 4);
     if (hwnd_ && gestureTimer_) KillTimer(hwnd_, 6);
+    if (hwnd_) KillTimer(hwnd_, 5);
     if (findEdit_) DestroyWindow(findEdit_);
     if (findEditFont_) DeleteObject(findEditFont_);
     if (findEditBrush_) DeleteObject(findEditBrush_);
@@ -431,6 +432,8 @@ void DocView::SetEmbedded(bool embedded) {
 
 void DocView::ClearDocument() {
     if (middlePan_) EndMiddlePan();
+    CancelNotesDraft();
+    notesDraftRestored_ = false;
     CancelInkAutoShape();
     ResetFindState();
     pageFitMode_ = DocView::PageFitMode::Free;
@@ -500,6 +503,8 @@ void DocView::ClearDocument() {
 
 void DocView::SetDocument(std::unique_ptr<Document> doc, bool preserveScroll, bool preserveInk) {
     if (middlePan_) EndMiddlePan();
+    CancelNotesDraft();
+    notesDraftRestored_ = false;
     StopGestureInertia();
     ReadSelClear();
     CancelInkAutoShape();
@@ -625,6 +630,7 @@ void DocView::SetDocument(std::unique_ptr<Document> doc, bool preserveScroll, bo
         pageHighlights_ = std::move(savedHighlights);
         textHighlights_ = std::move(savedTextHighlights);
         notesDirty_ = savedDirty;
+        if (savedDirty) ScheduleNotesDraft();
     } else {
         std::wstring noteError;
         LoadNotes(&noteError);
@@ -639,6 +645,8 @@ void DocView::SetDocument(std::unique_ptr<Document> doc, bool preserveScroll, bo
 
 void DocView::SetError(const std::wstring& message, const std::wstring& path, const std::wstring& sourceText) {
     if (middlePan_) EndMiddlePan();
+    CancelNotesDraft();
+    notesDraftRestored_ = false;
     CancelInkAutoShape();
     scrollMetricsValid_ = false;
     doc_.reset();
@@ -4865,6 +4873,9 @@ LRESULT DocView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             RecognizeInkShape();
         } else if (wp == 4) {
             AdvanceHoverAnim();
+        } else if (wp == 5) {
+            KillTimer(hwnd_, 5);
+            SaveNotesDraft();
         }
         return 0;
     case WM_CAPTURECHANGED:

@@ -205,6 +205,7 @@ struct Settings {
     std::vector<int> fullscreenInkPresets;
     bool fullscreenToolbarTop = false;
     bool showAnnotations = true;
+    bool restoreSession = true;
     int fullscreenPenWidth = 3;
     int fullscreenEraserSize = 18;
     bool fullscreenTwoFingerPan = true;

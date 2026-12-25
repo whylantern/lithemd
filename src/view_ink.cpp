@@ -263,10 +263,33 @@ void DocView::ClearAnnotations() {
     pageHighlighting_ = false;
     inkDrawing_ = false;
     inkFreehandActive_ = false;
+    DiscardNotesDraft();
     notesDirty_ = false;
     notesError_.clear();
     InvalidateAll();
     if (events_.statusChanged) events_.statusChanged();
+}
+
+std::wstring DocView::NotesDraftPath() const {
+    std::wstring path = NotesPath();
+    return path.empty() ? L"" : path + L".draft";
+}
+
+void DocView::CancelNotesDraft() {
+    if (hwnd_) KillTimer(hwnd_, 5);
+}
+
+void DocView::DiscardNotesDraft() {
+    CancelNotesDraft();
+    std::wstring draft = NotesDraftPath();
+    if (!draft.empty() && FileExists(draft)) DeleteFileW(draft.c_str());
+    notesDraftRestored_ = false;
+}
+
+void DocView::ScheduleNotesDraft() {
+    if (!hwnd_ || !CanSaveNotes()) return;
+    KillTimer(hwnd_, 5);
+    SetTimer(hwnd_, 5, 1200, nullptr);
 }
 
 void DocView::MarkNotesDirty() {
@@ -274,17 +297,29 @@ void DocView::MarkNotesDirty() {
         notesDirty_ = true;
         if (events_.statusChanged) events_.statusChanged();
     }
+    ScheduleNotesDraft();
 }
 
-bool DocView::SaveNotes(std::wstring* error) {
-    if (error) error->clear();
-    if (!doc_ || doc_->path.empty()) {
-        if (error) *error = L"当前没有可保存的文档";
+bool DocView::SaveNotesDraft() {
+    if (!notesDirty_ || !CanSaveNotes()) return false;
+    if (inkEdit_ || inkDrawing_ || inkFreehandActive_ || inkShapeDrawing_ || textHighlighting_) {
+        if (hwnd_) SetTimer(hwnd_, 5, 600, nullptr);
         return false;
     }
-    if (inkEdit_) InkCommitText();
-    if (inkDrawing_ || inkFreehandActive_ || inkShapeDrawing_ || textHighlighting_) InkEnd();
+    std::wstring path = NotesDraftPath();
+    if (path.empty()) return false;
+    EnsureDir(PathDir(path));
+    std::wstring tmp = path + L".tmp";
+    if (!WriteTextFile(tmp, BuildNotesJson())) return false;
+    if (!MoveFileExW(tmp.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
 
+std::wstring DocView::BuildNotesJson() {
     auto buildLayerNode = [&](const DocView::InkLayer& layer, float posX, float posY,
                               float sizeScale) -> JNode {
         JNode layerNode = NoteObject();
@@ -394,15 +429,25 @@ bool DocView::SaveNotes(std::wstring* error) {
     }
     root.members.emplace_back(L"textHighlights", std::move(textHl));
 
+    return PrettyJson(root) + L"\n";
+}
+
+bool DocView::SaveNotes(std::wstring* error) {
+    if (error) error->clear();
+    if (!doc_ || doc_->path.empty()) {
+        if (error) *error = L"当前没有可保存的文档";
+        return false;
+    }
+    if (inkEdit_) InkCommitText();
+    if (inkDrawing_ || inkFreehandActive_ || inkShapeDrawing_ || textHighlighting_) InkEnd();
     std::wstring path = NotesPath();
     if (path.empty()) {
         if (error) *error = L"无法确定笔记文件位置";
         return false;
     }
-    std::wstring text = PrettyJson(root) + L"\n";
+    std::wstring text = BuildNotesJson();
     EnsureDir(PathDir(path));
     std::wstring tmp = path + L".tmp";
-    std::wstring writeError;
     if (!WriteTextFile(tmp, text)) {
         if (error) *error = L"无法写入笔记文件";
         return false;
@@ -413,6 +458,7 @@ bool DocView::SaveNotes(std::wstring* error) {
         if (error) *error = L"无法替换笔记文件（可能被占用）";
         return false;
     }
+    DiscardNotesDraft();
     notesDirty_ = false;
     notesError_.clear();
     if (events_.statusChanged) events_.statusChanged();
@@ -422,38 +468,68 @@ bool DocView::SaveNotes(std::wstring* error) {
 bool DocView::LoadNotes(std::wstring* error) {
     if (error) error->clear();
     notesError_.clear();
+    notesDraftRestored_ = false;
+    CancelNotesDraft();
     if (!doc_ || doc_->path.empty()) return true;
-    std::wstring path = NotesPath();
-    if (path.empty() || !FileExists(path)) return true;
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
-        uint64_t noteSize = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-        if (noteSize > 64ull * 1024 * 1024) {
-            notesError_ = L"笔记文件超过 64 MB，已跳过加载";
-            if (error) *error = notesError_;
+    std::wstring mainPath = NotesPath();
+    if (mainPath.empty()) return true;
+    std::wstring draftPath = NotesDraftPath();
+    JNode root;
+    bool fromDraft = false;
+    bool loaded = false;
+    auto loadNodeFrom = [&](const std::wstring& path, bool reportError) -> bool {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+            uint64_t noteSize = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+            if (noteSize > 64ull * 1024 * 1024) {
+                if (reportError) {
+                    notesError_ = L"笔记文件超过 64 MB，已跳过加载";
+                    if (error) *error = notesError_;
+                }
+                return false;
+            }
+        }
+        std::vector<uint8_t> bytes;
+        if (!ReadFileBytes(path, bytes)) {
+            if (reportError) {
+                notesError_ = L"无法读取笔记文件";
+                if (error) *error = notesError_;
+            }
             return false;
         }
+        std::wstring enc, text = DecodeBytes(bytes, enc);
+        JNode parsed;
+        if (!ParseJson(text, parsed) || parsed.kind != JKind::Object) {
+            if (reportError) {
+                notesError_ = L"笔记文件格式无效";
+                if (error) *error = notesError_;
+            }
+            return false;
+        }
+        std::wstring stored;
+        if (auto* docNode = parsed.Get(L"document"); docNode && docNode->kind == JKind::String)
+            stored = docNode->str;
+        if (!stored.empty() && _wcsicmp(stored.c_str(), AbsolutePath(doc_->path).c_str()) != 0) {
+            if (reportError) {
+                notesError_ = L"笔记文件属于其他文档";
+                if (error) *error = notesError_;
+            }
+            return false;
+        }
+        root = std::move(parsed);
+        return true;
+    };
+    if (!draftPath.empty() && FileExists(draftPath)) {
+        if (loadNodeFrom(draftPath, false)) {
+            fromDraft = true;
+            loaded = true;
+        } else {
+            DeleteFileW(draftPath.c_str());
+        }
     }
-    std::vector<uint8_t> bytes;
-    if (!ReadFileBytes(path, bytes)) {
-        notesError_ = L"无法读取笔记文件";
-        if (error) *error = notesError_;
-        return false;
-    }
-    std::wstring enc, text = DecodeBytes(bytes, enc);
-    JNode root;
-    if (!ParseJson(text, root) || root.kind != JKind::Object) {
-        notesError_ = L"笔记文件格式无效";
-        if (error) *error = notesError_;
-        return false;
-    }
-    std::wstring stored;
-    if (auto* docNode = root.Get(L"document"); docNode && docNode->kind == JKind::String)
-        stored = docNode->str;
-    if (!stored.empty() && _wcsicmp(stored.c_str(), AbsolutePath(doc_->path).c_str()) != 0) {
-        notesError_ = L"笔记文件属于其他文档";
-        if (error) *error = notesError_;
-        return false;
+    if (!loaded) {
+        if (!FileExists(mainPath)) return true;
+        if (!loadNodeFrom(mainPath, true)) return false;
     }
 
     auto parseLayerNode = [&](const JNode& node, float posX, float posY,
@@ -620,7 +696,8 @@ bool DocView::LoadNotes(std::wstring* error) {
             if (h.block >= 0 && h.start >= 0 && h.length > 0) textHighlights_.push_back(h);
         }
     }
-    notesDirty_ = false;
+    notesDirty_ = fromDraft;
+    notesDraftRestored_ = fromDraft;
     if (events_.statusChanged) events_.statusChanged();
     InvalidateAll();
     return true;

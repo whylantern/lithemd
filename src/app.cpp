@@ -13,6 +13,7 @@
 #include "file_watch.h"
 #include "file_policy.h"
 #include "reading_positions.h"
+#include "session_state.h"
 #include "speech_reader.h"
 #include "ui/drawer.h"
 #include "ui/editor_pane.h"
@@ -1601,6 +1602,9 @@ void SettingsWindow::Paint() {
 
     c.FillRect(24, 1564, w - 48, 1, p.border);
     c.DrawText(L"阅读版式", 24, 1576, 220, 22, 13, p.fg, true);
+    AddBtn(57, 500, 1570, 214, 30,
+           settings_->restoreSession ? L"启动恢复上次会话：开" : L"启动恢复上次会话：关",
+           settings_->restoreSession);
     c.DrawText(L"字号", 24, 1606, 60, 20, 11.5f, p.muted);
     AddBtn(50, 64, 1600, 34, 32, L"A−");
     c.StrokeRound(104, 1600, 78, 32, 6, p.border);
@@ -1899,6 +1903,15 @@ void SettingsWindow::Click(int id) {
     case 54: settings_->contentWidth = 860; break;
     case 55: settings_->contentWidth = 1040; break;
     case 56: settings_->contentWidth = 1200; break;
+    case 57:
+        settings_->restoreSession = !settings_->restoreSession;
+        if (!settings_->restoreSession) {
+            std::wstring cfg = settings_->configPath.empty() ? Settings::ResolveConfigPath()
+                                                             : settings_->configPath;
+            std::wstring sessionFile = PathJoin(PathDir(cfg), L"session.json");
+            if (FileExists(sessionFile)) DeleteFileW(sessionFile.c_str());
+        }
+        break;
     case 60: {
         wchar_t file[32768] = L"";
         std::wstring filter = TranslateUi(L"图片") + L'\0' +
@@ -2202,6 +2215,7 @@ void SettingsWindow::Click(int id) {
             PathJoin(localDir, L"state.ini"),
             PathJoin(localDir, L"reading-positions.json"),
             PathJoin(cfgDir, L"reading-positions.json"),
+            PathJoin(cfgDir, L"session.json"),
             cfgPath
         };
         for (auto& path : paths) {
@@ -2213,6 +2227,7 @@ void SettingsWindow::Click(int id) {
         settings_->dark = false;
         settings_->zoom = 1.0;
         settings_->wheelStep = 3;
+        settings_->restoreSession = true;
         settings_->inkToolsVisible = Settings::DefaultInkTools;
         settings_->inkPresets = DefaultInkPresets();
         settings_->inkToolbarPresets = DefaultInkToolbarSlots();
@@ -2612,10 +2627,11 @@ public:
         }
         SetDarkTitle(hwnd_, settings_.dark);
         DragAcceptFiles(hwnd_, TRUE);
-        positionsPath_ = PathJoin(PathDir(settings_.configPath.empty() ? Settings::ResolveConfigPath()
-                                                                      : settings_.configPath),
-                                  L"reading-positions.json");
+        std::wstring cfgDir = PathDir(settings_.configPath.empty() ? Settings::ResolveConfigPath()
+                                                                   : settings_.configPath);
+        positionsPath_ = PathJoin(cfgDir, L"reading-positions.json");
         positions_ = ReadingPositions::Load(positionsPath_);
+        sessionPath_ = PathJoin(cfgDir, L"session.json");
         tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                    WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                    CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
@@ -2677,8 +2693,13 @@ public:
         LayoutChildren();
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         UpdateWindow(hwnd_);
-        for (size_t i = 0; i < initialFiles_.size(); i++)
-            OpenFile(initialFiles_[i], true, i + 1 == initialFiles_.size());
+        bool restored = false;
+        if (initialFiles_.empty() && !openSettings_ && settings_.restoreSession)
+            restored = RestoreSession();
+        if (!restored) {
+            for (size_t i = 0; i < initialFiles_.size(); i++)
+                OpenFile(initialFiles_[i], true, i + 1 == initialFiles_.size());
+        }
         UpdateTitle();
         InvalidateChrome();
         if (openSettings_) PostMessageW(hwnd_, WM_COMMAND, CMD_APP_OPEN_SETTINGS, 0);
@@ -3041,6 +3062,7 @@ private:
         case WM_CLOSE:
             if (!ConfirmCloseAll()) return 0;
             RememberAllReadingPositions();
+            SaveSession();
             DestroyWindow(hwnd_);
             return 0;
         case WM_DESTROY:
@@ -3702,6 +3724,115 @@ private:
         }
     }
 
+    static std::wstring SessionKey(const std::wstring& path) {
+        return ToLower(AbsolutePath(path));
+    }
+
+    SessionViewState CaptureViewState(DocView* view) const {
+        SessionViewState state;
+        if (!view) return state;
+        double fraction = view->ScrollFraction();
+        if (fraction >= 0) state.scroll = std::clamp(fraction, 0.0, 1.0);
+        state.fit = (int)view->PageFit();
+        state.twoPage = view->TwoPage();
+        state.source = view->IsSource();
+        return state;
+    }
+
+    void ApplyViewState(DocView* view, const SessionViewState& state) {
+        if (!view || !view->Doc()) return;
+        if (state.source && view->CanSource() && !view->IsSource()) view->SetSource(true);
+        if (view->SupportsPagedReading()) {
+            view->SetTwoPage(state.twoPage);
+            view->SetPageFit((DocView::PageFitMode)std::clamp(state.fit, 0, 3));
+        }
+        view->RestoreScrollFraction(std::clamp(state.scroll, 0.0, 1.0));
+    }
+
+    void SaveSession() {
+        if (restoringSession_ || sessionPath_.empty()) return;
+        if (!settings_.restoreSession) {
+            if (FileExists(sessionPath_)) DeleteFileW(sessionPath_.c_str());
+            return;
+        }
+        SessionState state;
+        state.valid = true;
+        for (size_t i = 0; i < tabs_.size(); i++) {
+            if (tabs_[i].path.empty()) continue;
+            if ((int)i == active_) state.active = (int)state.tabs.size();
+            SessionTabState tab;
+            tab.path = tabs_[i].path;
+            tab.view = CaptureViewState(tabs_[i].view.get());
+            state.tabs.push_back(std::move(tab));
+        }
+        state.split = split_ && splitView_ && splitView_->Doc() && !splitPath_.empty();
+        if (state.split) {
+            state.splitPinned = splitPinned_;
+            state.splitPath = splitPinned_ && !splitTargetPath_.empty() ? splitTargetPath_ : splitPath_;
+            state.splitView = CaptureViewState(splitView_.get());
+        }
+        state.Save(sessionPath_);
+    }
+
+    bool RestoreSession() {
+        if (sessionPath_.empty() || !FileExists(sessionPath_)) return false;
+        SessionState state = SessionState::Load(sessionPath_);
+        if (!state.valid || state.tabs.empty()) return false;
+        restoringSession_ = true;
+        pendingTabViews_.clear();
+        hasPendingSplitView_ = false;
+        pendingSplitKey_.clear();
+        std::wstring activeSavedPath;
+        if (state.active >= 0 && state.active < (int)state.tabs.size())
+            activeSavedPath = SessionKey(state.tabs[(size_t)state.active].path);
+        for (const auto& saved : state.tabs) {
+            std::wstring path = AbsolutePath(saved.path);
+            if (path.empty() || !FileExists(path)) continue;
+            pendingTabViews_[SessionKey(path)] = saved.view;
+            OpenFile(path, false, false);
+        }
+        bool anyDoc = false;
+        for (auto& tab : tabs_) if (tab.view && tab.view->Doc()) { anyDoc = true; break; }
+        if (!anyDoc) {
+            for (auto& tab : tabs_) if (tab.view) DestroyWindow(tab.view->hwnd());
+            tabs_.clear();
+            active_ = -1;
+            restoringSession_ = false;
+            pendingTabViews_.clear();
+            hasPendingSplitView_ = false;
+            pendingSplitKey_.clear();
+            return false;
+        }
+        if (state.split && !state.splitPath.empty()) {
+            std::wstring splitPath = AbsolutePath(state.splitPath);
+            if (FileExists(splitPath)) {
+                hasPendingSplitView_ = true;
+                pendingSplitKey_ = SessionKey(splitPath);
+                pendingSplitView_ = state.splitView;
+            }
+        }
+        active_ = -1;
+        int target = -1;
+        if (!activeSavedPath.empty()) {
+            for (size_t i = 0; i < tabs_.size(); i++) {
+                if (SessionKey(tabs_[i].path) == activeSavedPath) {
+                    target = (int)i;
+                    break;
+                }
+            }
+        }
+        if (target >= 0) SwitchTab(target);
+        if (state.split && active_ >= 0) {
+            if (state.splitPinned && hasPendingSplitView_) SetSplitPath(state.splitPath);
+            else if (!state.splitPinned) ToggleSplit();
+        }
+        restoringSession_ = false;
+        pendingTabViews_.erase(SessionKey(activeSavedPath));
+        hasPendingSplitView_ = false;
+        pendingSplitKey_.clear();
+        return true;
+    }
+
     void RememberReadingPosition(DocView* view, const std::wstring& path) {
         if (!view || path.empty()) return;
         double fraction = view->ScrollFraction();
@@ -3750,6 +3881,14 @@ private:
         toolbarFocusCmd_ = 0;
         EnsureActiveTabVisible();
         LayoutChildren();
+        if (active_ >= 0) {
+            Tab& activeTab = tabs_[(size_t)active_];
+            auto pit = pendingTabViews_.find(SessionKey(activeTab.path));
+            if (pit != pendingTabViews_.end() && activeTab.view) {
+                ApplyViewState(activeTab.view.get(), pit->second);
+                pendingTabViews_.erase(pit);
+            }
+        }
         UpdateTitle();
         UpdateOutline();
         workspace_.SetActivePath(ActivePath(), true);
@@ -3758,6 +3897,7 @@ private:
         UpdateSplitContent();
         InvalidateChrome();
         if (DocView* v = ActiveView()) v->FocusView();
+        SaveSession();
     }
 
     void StartWatching() {
@@ -3827,7 +3967,10 @@ private:
             TranslateUi(L"当前文档有未保存的笔记。\n\n是否保存后再继续？").c_str(),
             L"LitheMD", MB_YESNOCANCEL | MB_ICONWARNING);
         if (result == IDCANCEL) return false;
-        if (result == IDNO) return true;
+        if (result == IDNO) {
+            view->DiscardNotesDraft();
+            return true;
+        }
         std::wstring error;
         if (!view->SaveNotes(&error)) {
             std::wstring msg = error.empty() ? L"保存笔记失败" : error;
@@ -3842,18 +3985,34 @@ private:
         for (auto& tab : tabs_) {
             if (tab.view && tab.view->IsEditing() && !ConfirmEndEdit(tab.view.get())) return false;
         }
+        if (splitView_ && splitView_->IsEditing() && !ConfirmEndEdit(splitView_.get())) return false;
         bool dirty = false;
-        for (auto& tab : tabs_) if (tab.view && tab.view->HasUnsavedNotes() && tab.view->CanSaveNotes()) dirty = true;
+        for (auto& tab : tabs_)
+            if (tab.view && tab.view->HasUnsavedNotes() && tab.view->CanSaveNotes()) dirty = true;
+        if (splitView_ && splitView_->HasUnsavedNotes() && splitView_->CanSaveNotes()) dirty = true;
         if (!dirty) return true;
         int result = MessageBoxW(hwnd_,
             TranslateUi(L"有标签页含未保存的笔记。\n\n是否保存全部笔记后退出？").c_str(),
             L"LitheMD", MB_YESNOCANCEL | MB_ICONWARNING);
         if (result == IDCANCEL) return false;
-        if (result == IDNO) return true;
+        if (result == IDNO) {
+            for (auto& tab : tabs_) if (tab.view) tab.view->DiscardNotesDraft();
+            if (splitView_) splitView_->DiscardNotesDraft();
+            return true;
+        }
         for (auto& tab : tabs_) {
-            if (!tab.view || !tab.view->HasUnsavedNotes()) continue;
+            if (!tab.view || !tab.view->HasUnsavedNotes() || !tab.view->CanSaveNotes()) continue;
             std::wstring error;
             if (!tab.view->SaveNotes(&error)) {
+                std::wstring msg = error.empty() ? L"保存笔记失败" : error;
+                MessageBoxW(hwnd_, TranslateUi(msg).c_str(),
+                            L"LitheMD", MB_OK | MB_ICONERROR);
+                return false;
+            }
+        }
+        if (splitView_ && splitView_->HasUnsavedNotes() && splitView_->CanSaveNotes()) {
+            std::wstring error;
+            if (!splitView_->SaveNotes(&error)) {
                 std::wstring msg = error.empty() ? L"保存笔记失败" : error;
                 MessageBoxW(hwnd_, TranslateUi(msg).c_str(),
                             L"LitheMD", MB_OK | MB_ICONERROR);
@@ -3888,6 +4047,7 @@ private:
         UpdateSplitContent();
         InvalidateChrome();
         if (DocView* v = ActiveView()) v->FocusView();
+        SaveSession();
     }
 
     void CloseCurrentTab() {
@@ -4452,6 +4612,15 @@ private:
         return true;
     }
 
+    void ApplyPendingSplitView() {
+        if (!splitView_ || !splitView_->Doc() || !hasPendingSplitView_ || pendingSplitKey_.empty()) return;
+        if (split_ && !splitPath_.empty() && SessionKey(splitPath_) == pendingSplitKey_) {
+            ApplyViewState(splitView_.get(), pendingSplitView_);
+            hasPendingSplitView_ = false;
+            pendingSplitKey_.clear();
+        }
+    }
+
     void UpdateSplitContent() {
         if (!split_ || !splitView_) return;
         std::wstring path = splitPinned_ ? splitTargetPath_ : ActivePath();
@@ -4485,7 +4654,9 @@ private:
         focusedPane_ = 0;
         UpdateSplitContent();
         LayoutChildren();
+        ApplyPendingSplitView();
         InvalidateChrome();
+        SaveSession();
     }
 
     void ToggleSplit() {
@@ -4497,7 +4668,9 @@ private:
             splitPinned_ = false;
             splitTargetPath_.clear();
             LayoutChildren();
+            ApplyPendingSplitView();
             InvalidateChrome();
+            SaveSession();
             return;
         }
         if (active_ < 0 || !ActiveView() || !ActiveView()->Doc()) return;
@@ -4509,7 +4682,9 @@ private:
         splitPath_.clear();
         UpdateSplitContent();
         LayoutChildren();
+        ApplyPendingSplitView();
         InvalidateChrome();
+        SaveSession();
     }
 
     void OpenSplitFileDialog() {
@@ -4772,6 +4947,7 @@ private:
             LayoutChildren();
             InvalidateChrome();
         }
+        SaveSession();
         ProcessPendingOpens();
     }
 
@@ -4884,7 +5060,8 @@ private:
         case DocKind::Doc: s += L"  ·  " + std::to_wstring(doc->docParagraphs) + L" 个段落"; break;
         default: break;
         }
-        if (view && view->HasUnsavedNotes()) s += L"  ·  笔记未保存";
+        if (view && view->HasUnsavedNotes())
+            s += view->NotesDraftRestored() ? L"  ·  已恢复草稿（未保存）" : L"  ·  笔记未保存";
         if (view && !view->NotesError().empty()) s += L"  ·  笔记文件异常";
         if (view && view->IsEditing()) {
             s += L"  ·  编辑中";
@@ -5530,6 +5707,12 @@ private:
     FileWatcher watcher_;
     ReadingPositions positions_;
     std::wstring positionsPath_;
+    std::wstring sessionPath_;
+    bool restoringSession_ = false;
+    std::map<std::wstring, SessionViewState> pendingTabViews_;
+    bool hasPendingSplitView_ = false;
+    std::wstring pendingSplitKey_;
+    SessionViewState pendingSplitView_;
     bool split_ = false;
     bool splitPinned_ = false;
     std::unique_ptr<DocView> splitView_;

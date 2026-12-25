@@ -176,6 +176,8 @@ public:
     void ScrollEnd();
     void RedoInk();
     bool HasUnsavedNotes() const { return notesDirty_; }
+    bool NotesDraftRestored() const { return notesDraftRestored_; }
+    void DiscardNotesDraft();
     Color CurrentInkColor() const;
     int CurrentInkColorIndex() const { return inkColor_; }
     void SelectInkColor(int index);
@@ -495,6 +497,7 @@ private:
     DRect pageHighlightDragRect_;
     std::vector<InkPoint> pageHighlightPath_;
     bool notesDirty_ = false;
+    bool notesDraftRestored_ = false;
     std::wstring notesError_;
     int dragging_ = 0;        // 1 column, 2 row
     int dragIndex_ = -1;
@@ -586,6 +589,11 @@ private:
         std::wstring error;
     } pagedState_;
 
+    std::wstring BuildNotesJson();
+    std::wstring NotesDraftPath() const;
+    bool SaveNotesDraft();
+    void ScheduleNotesDraft();
+    void CancelNotesDraft();
     void BuildSource();
     void BuildJson();
     void RelayoutIfNeeded();

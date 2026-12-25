@@ -1861,6 +1861,11 @@ Settings Settings::Load() {
                     if (v == L"false" || v == L"0") s.showAnnotations = false;
                     else if (v == L"true" || v == L"1") s.showAnnotations = true;
                 }
+                else if (key == L"restoresession") {
+                    std::wstring v = ToLower(NodeText(&m.second));
+                    if (v == L"false" || v == L"0") s.restoreSession = false;
+                    else if (v == L"true" || v == L"1") s.restoreSession = true;
+                }
                 else if (key == L"canvaswidth") s.canvasWidth = (int)m.second.number;
                 else if (key == L"canvasheight") s.canvasHeight = (int)m.second.number;
                 else if (key == L"canvasdark") {
@@ -2071,6 +2076,7 @@ bool Settings::Save() {
     out += L"  \"wheelStep\": " + std::to_wstring(wheelStep) + L",\n";
     out += L"  \"inkToolsVisible\": " + std::to_wstring(inkToolsVisible) + L",\n";
     out += std::wstring(L"  \"showAnnotations\": ") + (showAnnotations ? L"true" : L"false") + L",\n";
+    out += std::wstring(L"  \"restoreSession\": ") + (restoreSession ? L"true" : L"false") + L",\n";
     out += L"  \"canvasWidth\": " + std::to_wstring(canvasWidth) + L",\n";
     out += L"  \"canvasHeight\": " + std::to_wstring(canvasHeight) + L",\n";
     out += std::wstring(L"  \"canvasDark\": ") + (canvasDark ? L"true" : L"false") + L",\n";
