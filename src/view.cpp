@@ -3925,11 +3925,13 @@ void DocView::AdvanceGestureInertia() {
 
 void DocView::OnMouseDown(int px, int py, bool ctrl) {
     StopGestureInertia();
-    if (events_.activated) events_.activated();
     float scale = GetDpiForWindow(hwnd_) / 96.0f;
     float x = px / scale, y = py / scale;
-    if (!exporting_ && findVisible_ && HandleFindClick(x, y)) return;
+    // Move focus before announcing activation so the host resolves the same
+    // focused view for title/outline/toolbar and command dispatch.
     SetFocus(hwnd_);
+    if (events_.activated) events_.activated();
+    if (!exporting_ && findVisible_ && HandleFindClick(x, y)) return;
     if (inkMode_) CancelInkAutoShape();
     if (middlePan_) {
         EndMiddlePan();
