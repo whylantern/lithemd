@@ -54,6 +54,7 @@ struct DocViewEvents {
     std::function<void()> editStateChanged;
     std::function<void(int, int)> editCaretChanged;
     std::function<void()> focused;
+    std::function<void()> activated;
 };
 
 struct InkPoint {

@@ -24,6 +24,67 @@ namespace platform = lithemd::platform;
 
 namespace {
 
+// PDF text layers are not guaranteed to list characters in visual reading order.
+// Build a stable top-to-bottom, left-to-right order once per selection query so
+// drag ranges, copied text, speech and highlight quotes agree with what the
+// reader sees on the page.
+std::vector<int> PagedVisualOrder(const std::vector<PagedChar>& chars) {
+    int n = (int)chars.size();
+    std::vector<int> byTop(n);
+    for (int i = 0; i < n; i++) byTop[(size_t)i] = i;
+    std::stable_sort(byTop.begin(), byTop.end(), [&](int a, int b) {
+        const auto& A = chars[(size_t)a];
+        const auto& B = chars[(size_t)b];
+        if (std::abs(A.top - B.top) > 0.0005f) return A.top < B.top;
+        return A.left < B.left;
+    });
+    struct Line { float top = 0, bottom = 0; std::vector<int> idx; };
+    std::vector<Line> lines;
+    for (int id : byTop) {
+        const auto& c = chars[(size_t)id];
+        float h = std::max(0.001f, c.bottom - c.top);
+        bool placed = false;
+        if (!lines.empty()) {
+            auto& l = lines.back();
+            float lh = std::max(0.001f, l.bottom - l.top);
+            float tol = std::max(h, lh) * 0.5f;
+            if (std::abs(c.top - l.top) <= tol || std::abs((c.top + c.bottom) * 0.5f - (l.top + l.bottom) * 0.5f) <= tol) {
+                l.idx.push_back(id);
+                l.top = std::min(l.top, c.top);
+                l.bottom = std::max(l.bottom, c.bottom);
+                placed = true;
+            }
+        }
+        if (!placed) {
+            Line l;
+            l.top = c.top;
+            l.bottom = c.bottom;
+            l.idx.push_back(id);
+            lines.push_back(std::move(l));
+        }
+    }
+    std::vector<int> order;
+    order.reserve((size_t)n);
+    for (auto& l : lines) {
+        std::stable_sort(l.idx.begin(), l.idx.end(), [&](int a, int b) {
+            return chars[(size_t)a].left < chars[(size_t)b].left;
+        });
+        for (int id : l.idx) order.push_back(id);
+    }
+    return order;
+}
+
+int PagedOrderPos(const std::vector<int>& order, int raw) {
+    for (int i = 0; i < (int)order.size(); i++) {
+        if (order[(size_t)i] == raw) return i;
+    }
+    return -1;
+}
+
+} // namespace
+
+namespace {
+
 enum class Mode { Welcome, Document, Source, Json, Grid, Paged, Image, Error };
 
 constexpr float kMargin = 44.0f;
@@ -2724,13 +2785,21 @@ bool DocView::ReadSelPageRects(int page, std::vector<DRect>& rects) {
     if (it == pageTextCache_.end() || it->second.empty()) return false;
     auto& chars = it->second;
     int n = (int)chars.size();
-    int start = (page == pa) ? std::clamp(ca, 0, n - 1) : 0;
-    int end = (page == pb) ? std::clamp(cb, 0, n - 1) : n - 1;
-    if (end < start) std::swap(start, end);
     struct LineRect { float x0, y0, x1, y1; };
     std::vector<LineRect> lines;
-    for (int i = start; i <= end; i++) {
-        auto& c = chars[(size_t)i];
+    std::vector<int> order = PagedVisualOrder(chars);
+    int start = 0, end = n - 1;
+    if (page == pa) {
+        int p = PagedOrderPos(order, std::clamp(ca, 0, n - 1));
+        if (p >= 0) start = p;
+    }
+    if (page == pb) {
+        int p = PagedOrderPos(order, std::clamp(cb, 0, n - 1));
+        if (p >= 0) end = p;
+    }
+    if (page == pa && page == pb && start > end) std::swap(start, end);
+    for (int k = start; k <= end && k < (int)order.size(); k++) {
+        auto& c = chars[(size_t)order[(size_t)k]];
         if (c.ch == L' ' || c.ch == L'\t') continue;
         float x0 = c.left * pwScr, x1 = c.right * pwScr;
         float y0 = c.top * phScr, y1 = c.bottom * phScr;
@@ -2739,8 +2808,8 @@ bool DocView::ReadSelPageRects(int page, std::vector<DRect>& rects) {
         if (!lines.empty()) {
             auto& l = lines.back();
             float avgH = std::max(1.0f, (l.y1 - l.y0));
-            if (std::abs(l.y0 - y0) < avgH * 0.35f && std::abs(l.y1 - y1) < avgH * 0.35f &&
-                x0 >= l.x1 - avgH * 0.4f && x0 <= l.x1 + avgH * 1.2f) {
+            if (std::abs(l.y0 - y0) < avgH * 0.5f && std::abs(l.y1 - y1) < avgH * 0.5f &&
+                x0 >= l.x1 - avgH * 1.5f && x0 <= l.x1 + avgH * 2.5f) {
                 l.x1 = std::max(l.x1, x1);
                 l.x0 = std::min(l.x0, x0);
                 l.y0 = std::min(l.y0, y0);
@@ -2790,17 +2859,33 @@ std::wstring DocView::ReadSelText() const {
         if (!paged_) return out;
         int pa = readSel_.apage, pb = readSel_.fpage;
         int ca = readSel_.achar, cb = readSel_.fchar;
-        if (pa > pb || (pa == pb && ca > cb)) { std::swap(pa, pb); std::swap(ca, cb); }
+        if (pa > pb) { std::swap(pa, pb); std::swap(ca, cb); }
+        else if (pa == pb) {
+            auto it0 = pageTextCache_.find(pa);
+            if (it0 != pageTextCache_.end() && !it0->second.empty()) {
+                std::vector<int> order = PagedVisualOrder(it0->second);
+                int ia = PagedOrderPos(order, ca), ib = PagedOrderPos(order, cb);
+                if (ia >= 0 && ib >= 0 && ia > ib) std::swap(ca, cb);
+            }
+        }
         for (int p = pa; p <= pb; p++) {
             auto it = pageTextCache_.find(p);
             if (it == pageTextCache_.end()) continue;
             auto& chars = it->second;
             int n = (int)chars.size();
             if (!n) continue;
-            int start = (p == pa) ? std::clamp(ca, 0, n - 1) : 0;
-            int end = (p == pb) ? std::clamp(cb, 0, n - 1) : n - 1;
-            if (end < start) std::swap(start, end);
-            for (int i = start; i <= end; i++) out.push_back(chars[(size_t)i].ch);
+            std::vector<int> order = PagedVisualOrder(chars);
+            int start = 0, end = n - 1;
+            if (p == pa) {
+                int pos = PagedOrderPos(order, std::clamp(ca, 0, n - 1));
+                if (pos >= 0) start = pos;
+            }
+            if (p == pb) {
+                int pos = PagedOrderPos(order, std::clamp(cb, 0, n - 1));
+                if (pos >= 0) end = pos;
+            }
+            if (start > end) std::swap(start, end);
+            for (int i = start; i <= end && i < (int)order.size(); i++) out.push_back(chars[(size_t)order[(size_t)i]].ch);
             if (p < pb) out.push_back(L'\n');
         }
         return out;
@@ -2942,7 +3027,15 @@ void DocView::ReadSelApplyHighlight(bool comment) {
         if (!paged_) return;
         int pa = readSel_.apage, pb = readSel_.fpage;
         int ca = readSel_.achar, cb = readSel_.fchar;
-        if (pa > pb || (pa == pb && ca > cb)) { std::swap(pa, pb); std::swap(ca, cb); }
+        if (pa > pb) { std::swap(pa, pb); std::swap(ca, cb); }
+        else if (pa == pb) {
+            auto it0 = pageTextCache_.find(pa);
+            if (it0 != pageTextCache_.end() && !it0->second.empty()) {
+                std::vector<int> order = PagedVisualOrder(it0->second);
+                int ia = PagedOrderPos(order, ca), ib = PagedOrderPos(order, cb);
+                if (ia >= 0 && ib >= 0 && ia > ib) std::swap(ca, cb);
+            }
+        }
         for (int p = pa; p <= pb; p++) {
             std::vector<DRect> rects;
             if (!ReadSelPageRects(p, rects)) continue;
@@ -2961,10 +3054,20 @@ void DocView::ReadSelApplyHighlight(bool comment) {
             if (it != pageTextCache_.end()) {
                 auto& chars = it->second;
                 int n = (int)chars.size();
-                int start = (p == pa) ? std::clamp(ca, 0, n - 1) : 0;
-                int end = (p == pb) ? std::clamp(cb, 0, n - 1) : n - 1;
-                if (end < start) std::swap(start, end);
-                for (int i = start; i <= end && i < n; i++) h.quote.push_back(chars[(size_t)i].ch);
+                if (n) {
+                    std::vector<int> order = PagedVisualOrder(chars);
+                    int start = 0, end = n - 1;
+                    if (p == pa) {
+                        int pos = PagedOrderPos(order, std::clamp(ca, 0, n - 1));
+                        if (pos >= 0) start = pos;
+                    }
+                    if (p == pb) {
+                        int pos = PagedOrderPos(order, std::clamp(cb, 0, n - 1));
+                        if (pos >= 0) end = pos;
+                    }
+                    if (start > end) std::swap(start, end);
+                    for (int i = start; i <= end && i < n; i++) h.quote.push_back(chars[(size_t)order[(size_t)i]].ch);
+                }
             }
             if (!any) { firstKind = 4; firstId = h.id; }
             any = true;
@@ -3822,6 +3925,7 @@ void DocView::AdvanceGestureInertia() {
 
 void DocView::OnMouseDown(int px, int py, bool ctrl) {
     StopGestureInertia();
+    if (events_.activated) events_.activated();
     float scale = GetDpiForWindow(hwnd_) / 96.0f;
     float x = px / scale, y = py / scale;
     if (!exporting_ && findVisible_ && HandleFindClick(x, y)) return;

@@ -2739,7 +2739,9 @@ private:
 
     struct TabHit {
         int index = -1;          // -1 = home
+        int token = -1;          // stable hover/tooltip key: tab index, -1 home, 5000 split tab
         bool home = false;
+        bool split = false;
         bool close = false;
         DRect rect;
         DRect closeRect;
@@ -2890,8 +2892,8 @@ private:
                 int hover = -2;
                 bool close = false;
                 for (auto& h : tabHits_) {
-                    if (h.closeRect.Contains(x, y)) { hover = h.index; close = true; break; }
-                    if (h.rect.Contains(x, y)) { hover = h.index; break; }
+                    if (h.closeRect.Contains(x, y)) { hover = h.token; close = true; break; }
+                    if (h.rect.Contains(x, y)) { hover = h.token; break; }
                 }
                 bool changed = false;
                 if (hover != hoverTab_ || close != hoverTabClose_) {
@@ -2909,7 +2911,7 @@ private:
                     SyncHoverAnim();
                     InvalidateChrome();
                 }
-                SetCursor(LoadCursorW(nullptr, (hover >= -1) ? IDC_HAND : IDC_ARROW));
+                SetCursor(LoadCursorW(nullptr, (hover != -2) ? IDC_HAND : IDC_ARROW));
             } else {
                 bool changed = false;
                 if (hoverTab_ != -2) {
@@ -2980,11 +2982,19 @@ private:
             if (y >= 0 && y < (float)kTabStripH) {
                 for (auto& h : tabHits_) {
                     if (h.closeRect.Contains(x, y)) {
-                        if (!h.home) CloseTab(h.index);
+                        if (h.split) ToggleSplit();
+                        else if (!h.home) CloseTab(h.index);
                         return 0;
                     }
                     if (h.rect.Contains(x, y)) {
-                        SwitchTab(h.home ? -1 : h.index);
+                        if (h.split) {
+                            focusedPane_ = 1;
+                            if (splitView_) splitView_->FocusView();
+                            InvalidateChrome();
+                        } else {
+                            focusedPane_ = 0;
+                            SwitchTab(h.home ? -1 : h.index);
+                        }
                         return 0;
                     }
                 }
@@ -3009,7 +3019,8 @@ private:
             if (y >= 0 && y < (float)kTabStripH) {
                 for (auto& h : tabHits_) {
                     if (h.rect.Contains(x, y)) {
-                        if (!h.home) CloseTab(h.index);
+                        if (h.split) ToggleSplit();
+                        else if (!h.home) CloseTab(h.index);
                         return 0;
                     }
                 }
@@ -3102,9 +3113,14 @@ private:
         if (active_ >= 0 && active_ < (int)tabs_.size()) return tabs_[(size_t)active_].view.get();
         return home_.get();
     }
-    DocView* CommandView() {
-        if (split_ && splitView_ && IsWindowVisible(splitView_->hwnd()) && focusedPane_ == 1)
-            return splitView_.get();
+    DocView* CommandView() const {
+        if (split_ && splitView_ && IsWindowVisible(splitView_->hwnd())) {
+            HWND focus = GetFocus();
+            DocView* active = ActiveView();
+            if (focus && active && active->hwnd() && focus == active->hwnd()) focusedPane_ = 0;
+            else if (focus && splitView_->hwnd() && focus == splitView_->hwnd()) focusedPane_ = 1;
+            if (focusedPane_ == 1) return splitView_.get();
+        }
         return ActiveView();
     }
     Tab* ActiveTab() {
@@ -3212,11 +3228,18 @@ private:
                 InvalidateChrome();
             }
         };
-        ev.focused = [this, view, home] {
-            if (home) focusedPane_ = 0;
-            else if (splitView_ && view == splitView_.get()) focusedPane_ = 1;
-            else if (view == ActiveView()) focusedPane_ = 0;
+        auto syncPaneFocus = [this, view, home] {
+            int pane = focusedPane_;
+            if (home) pane = 0;
+            else if (splitView_ && view == splitView_.get()) pane = 1;
+            else if (view == ActiveView()) pane = 0;
+            if (pane != focusedPane_) {
+                focusedPane_ = pane;
+                InvalidateChrome();
+            }
         };
+        ev.focused = syncPaneFocus;
+        ev.activated = syncPaneFocus;
         view->SetEvents(std::move(ev));
     }
 
@@ -3481,7 +3504,7 @@ private:
         case CMD_SPLIT_MENU: ShowSplitMenu(); break;
         case CMD_SPLIT_CURRENT:
             if (!split_) {
-                if (active_ >= 0 && ActiveView() && ActiveView()->Doc()) ToggleSplit();
+                if (active_ >= 0 && CommandView() && CommandView()->Doc()) ToggleSplit();
             } else if (splitPinned_) {
                 splitPinned_ = false;
                 splitTargetPath_.clear();
@@ -3492,44 +3515,45 @@ private:
                 InvalidateChrome();
             }
             break;
-        case CMD_SPLIT_CHOOSE:        case CMD_READ_ALOUD: StartSpeech(); break;
+        case CMD_SPLIT_CHOOSE: OpenSplitFileDialog(); break;
+        case CMD_READ_ALOUD: StartSpeech(); break;
         case CMD_SPEECH_PAUSE: ToggleSpeechPause(); break;
         case CMD_SPEECH_STOP: StopSpeech(); break;
         case CMD_PRESENT: TogglePresentation(); break;
         case CMD_RELOAD: if (!ActivePath().empty()) Reload(false); break;
         case CMD_CLOSE_TAB: CloseCurrentTab(); break;
         case CMD_PREVIEW:
-            if (DocView* v = ActiveView()) {
+            if (DocView* v = CommandView()) {
                 if (v->IsEditing() && !ConfirmEndEdit(v)) break;
                 v->SetSource(false);
             }
             break;
         case CMD_SOURCE:
-            if (DocView* v = ActiveView()) {
+            if (DocView* v = CommandView()) {
                 if (v->IsEditing() && !ConfirmEndEdit(v)) break;
                 v->SetSource(true);
             }
             break;
         case CMD_INK:
-            if (active_ < 0 || !(ActiveView() && ActiveView()->Doc())) {
+            if (active_ < 0 || !(CommandView() && CommandView()->Doc())) {
                 NewCanvas();
-            } else if (DocView* v = ActiveView()) {
+            } else if (DocView* v = CommandView()) {
                 v->SetInkMode(!v->InkMode());
                 InvalidateChrome();
             }
             break;
         case CMD_UNDO_INK:
-            if (DocView* v = ActiveView()) v->UndoInk();
+            if (DocView* v = CommandView()) v->UndoInk();
             break;
         case CMD_REDO_INK:
-            if (DocView* v = ActiveView()) v->RedoInk();
+            if (DocView* v = CommandView()) v->RedoInk();
             break;
         case CMD_CLEAR_ANNOTATIONS:
             ForEachView([](DocView* v) { v->ClearAnnotations(); });
             InvalidateChrome();
             break;
         case CMD_EDIT: {
-            DocView* v = ActiveView();
+            DocView* v = CommandView();
             if (!v || !v->Doc()) break;
             if (v->IsEditing()) {
                 ConfirmEndEdit(v);
@@ -3544,7 +3568,7 @@ private:
             break;
         }
         case CMD_EDIT_PREVIEW:
-            if (DocView* v = ActiveView(); v && v->IsEditing()) {
+            if (DocView* v = CommandView(); v && v->IsEditing()) {
                 v->ToggleEditPreview();
                 InvalidateChrome();
             }
@@ -3556,7 +3580,7 @@ private:
             ShowTutorialList();
             break;
         case CMD_SAVE_NOTES:
-            if (DocView* v = ActiveView(); v && v->IsEditing()) {
+            if (DocView* v = CommandView(); v && v->IsEditing()) {
                 std::wstring docError;
                 if (!v->SaveEdit(&docError)) {
                     std::wstring msg = docError.empty() ? L"保存文档失败" : docError;
@@ -3566,7 +3590,7 @@ private:
                     ShowToast(TranslateUi(L"文档已保存"));
                     InvalidateChrome();
                 }
-            } else if (DocView* v = ActiveView(); v && v->CanSaveNotes() && v->HasUnsavedNotes()) {
+            } else if (DocView* v = CommandView(); v && v->CanSaveNotes() && v->HasUnsavedNotes()) {
                 std::wstring noteError;
                 if (!v->SaveNotes(&noteError)) {
                     std::wstring msg = noteError.empty() ? L"保存笔记失败" : noteError;
@@ -3581,22 +3605,22 @@ private:
             }
             break;
         case CMD_PASTE_INK:
-            if (DocView* v = ActiveView()) v->PasteInkSelection();
+            if (DocView* v = CommandView()) v->PasteInkSelection();
             break;
         case CMD_DELETE_INK:
-            if (DocView* v = ActiveView()) v->DeleteInkSelection();
+            if (DocView* v = CommandView()) v->DeleteInkSelection();
             break;
         case CMD_GROUP_INK:
-            if (DocView* v = ActiveView()) v->GroupInkSelection(true);
+            if (DocView* v = CommandView()) v->GroupInkSelection(true);
             break;
         case CMD_UNGROUP_INK:
-            if (DocView* v = ActiveView()) v->GroupInkSelection(false);
+            if (DocView* v = CommandView()) v->GroupInkSelection(false);
             break;
         case CMD_HIGHLIGHT_PDF:
-            if (DocView* v = ActiveView()) v->SetPageHighlighter();
+            if (DocView* v = CommandView()) v->SetPageHighlighter();
             break;
         case CMD_FIND: {
-            DocView* v = ActiveView();
+            DocView* v = CommandView();
             if (v && v->CanSearchText()) {
                 v->OpenFindBar();
                 InvalidateChrome();
@@ -3606,13 +3630,13 @@ private:
             break;
         }
         case CMD_FIND_NEXT:
-            if (DocView* v = ActiveView(); v && v->CanSearchText()) v->FindNext(1);
+            if (DocView* v = CommandView(); v && v->CanSearchText()) v->FindNext(1);
             break;
         case CMD_FIND_PREV:
-            if (DocView* v = ActiveView(); v && v->CanSearchText()) v->FindNext(-1);
+            if (DocView* v = CommandView(); v && v->CanSearchText()) v->FindNext(-1);
             break;
         case CMD_GOTO_PAGE:
-            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+            if (DocView* v = CommandView(); v && v->SupportsPagedReading()) {
                 int total = v->PageCount();
                 int current = v->CurrentPageNumber();
                 if (current < 1) current = 1;
@@ -3637,19 +3661,19 @@ private:
             }
             break;
         case CMD_FIT_WIDTH:
-            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+            if (DocView* v = CommandView(); v && v->SupportsPagedReading()) {
                 v->SetPageFit(v->PageFitWidth() ? DocView::PageFitMode::Free : DocView::PageFitMode::Width);
                 InvalidateChrome();
             }
             break;
         case CMD_FIT_HEIGHT:
-            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+            if (DocView* v = CommandView(); v && v->SupportsPagedReading()) {
                 v->SetPageFit(v->PageFitHeight() ? DocView::PageFitMode::Free : DocView::PageFitMode::Height);
                 InvalidateChrome();
             }
             break;
         case CMD_FIT_PAGE:
-            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+            if (DocView* v = CommandView(); v && v->SupportsPagedReading()) {
                 v->SetPageFit(v->PageFitWholePage() ? DocView::PageFitMode::Free : DocView::PageFitMode::Page);
                 InvalidateChrome();
             }
@@ -3658,7 +3682,7 @@ private:
             ShowViewPresetMenu();
             break;
         case CMD_TWO_PAGE:
-            if (DocView* v = ActiveView(); v && v->SupportsPagedReading()) {
+            if (DocView* v = CommandView(); v && v->SupportsPagedReading()) {
                 v->SetTwoPage(!v->TwoPage());
                 InvalidateChrome();
             }
@@ -3673,7 +3697,7 @@ private:
             ToggleToolbarFocus();
             break;
         case CMD_EXPORT: {
-            DocView* v = ActiveView();
+            DocView* v = CommandView();
             if (v && v->Doc()) {
                 auto* win = new ExportWindow(v, &settings_);
                 if (!win->Create(hwnd_)) delete win;
@@ -3704,8 +3728,8 @@ private:
         case CMD_ZOOM_IN: SetZoom(settings_.zoom + 0.1); break;
         case CMD_ZOOM_OUT: SetZoom(settings_.zoom - 0.1); break;
         case CMD_ZOOM_RESET: SetZoom(1.0); break;
-        case CMD_JSON_EXPAND: if (DocView* v = ActiveView()) v->ExpandJson(true); break;
-        case CMD_JSON_COLLAPSE: if (DocView* v = ActiveView()) v->ExpandJson(false); break;
+        case CMD_JSON_EXPAND: if (DocView* v = CommandView()) v->ExpandJson(true); break;
+        case CMD_JSON_COLLAPSE: if (DocView* v = CommandView()) v->ExpandJson(false); break;
         }
         if (id >= CMD_ENC_UTF8 && id <= CMD_ENC_ANSI) {
             static const TextEncoding map[] = {
@@ -3743,12 +3767,15 @@ private:
         RECT rc{};
         GetClientRect(hwnd_, &rc);
         float w = rc.right / scale;
+        bool splitShown = split_ && !presentation_ && active_ >= 0 && ActiveView() && ActiveView()->Doc() &&
+                          !splitPath_.empty();
+        float rightEdge = splitShown ? std::floor(w * 0.5f) - 8.0f : w - 8.0f;
         for (auto& h : tabHits_) {
-            if (h.home) continue;
+            if (h.home || h.split) continue;
             if (h.index == active_) {
                 if (h.rect.x < 8) tabScroll_ += h.rect.x - 8;
                 float right = h.rect.x + h.rect.w;
-                if (right > w - 8) tabScroll_ += right - (w - 8);
+                if (right > rightEdge) tabScroll_ += right - rightEdge;
                 if (tabScroll_ < 0) tabScroll_ = 0;
                 break;
             }
@@ -4577,7 +4604,7 @@ private:
     }
 
     void ShowViewPresetMenu() {
-        DocView* v = ActiveView();
+        DocView* v = CommandView();
         if (!v || !v->SupportsPagedReading()) return;
         UpdateUiTargets();
         RECT anchor{};
@@ -5181,14 +5208,14 @@ private:
     }
 
     std::wstring StatusLeftString() const {
-        DocView* view = ActiveView();
+        DocView* view = CommandView();
         Document* doc = view ? view->Doc() : nullptr;
         if (active_ < 0) return L"就绪  ·  拖入文件或按 Ctrl+O 打开";
         if (!doc) {
             std::wstring title = ActiveTitle();
             return title.empty() ? L"打开失败" : title + L"  ·  打开失败";
         }
-        std::wstring s = ActiveTitle();
+        std::wstring s = (split_ && view == splitView_.get()) ? PathName(splitPath_) : ActiveTitle();
         s += L"  ·  " + DocKindName(doc->kind);
         s += L"  ·  " + FormatBytes(doc->size);
         if (doc->kind == DocKind::Image) {
@@ -5239,7 +5266,7 @@ private:
     std::wstring StatusRightString() const {
         int pct = (int)std::lround(settings_.zoom * 100.0);
         std::wstring s = std::to_wstring(pct) + L"%";
-        DocView* view = ActiveView();
+        DocView* view = CommandView();
         Document* doc = view ? view->Doc() : nullptr;
         if (doc) {
             if (view->IsEditing()) {
@@ -5312,7 +5339,7 @@ private:
             b.disabledReason = std::move(disabledReason);
             right.push_back(std::move(b));
         };
-        DocView* view = ActiveView();
+        DocView* view = CommandView();
         Document* doc = view ? view->Doc() : nullptr;
         bool json = doc && doc->kind == DocKind::Json && !view->IsSource();
         if (json) {
@@ -5560,22 +5587,30 @@ private:
         SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
     }
 
-    void UpdateTabTooltip(int index, bool close = false) {
+    void UpdateTabTooltip(int token, bool close = false) {
         if (!tooltip_) return;
-        if (index < 0) {
+        if (token == -2) {
             UpdateTooltipArea(DRect{}, L"");
             return;
         }
         const TabHit* hit = nullptr;
         for (auto& h : tabHits_) {
-            if (h.index == index) { hit = &h; break; }
+            if (h.token == token) { hit = &h; break; }
         }
         if (!hit) {
             UpdateTooltipArea(DRect{}, L"");
             return;
         }
         std::wstring text;
-        if (close && !hit->home) {
+        int index = hit->index;
+        if (hit->split) {
+            if (close) text = TranslateUi(L"关闭分屏");
+            else {
+                text = splitPath_.empty() ? TranslateUi(L"右侧文档") : splitPath_;
+                if (splitView_ && splitView_->HasUnsavedNotes())
+                    text += L"  ·  " + TranslateUi(L"未保存");
+            }
+        } else if (close && !hit->home) {
             text = TranslateUi(L"关闭标签页");
         } else if (hit->home) {
             text = TranslateUi(L"主页");
@@ -5610,8 +5645,16 @@ private:
         c.DrawText(L"md", 12, 7, 24, 24, 10.5f, HexColor(L"#FFFFFF"), true, false,
                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+        DocView* activeView = ActiveView();
+        bool splitShown = split_ && !presentation_ && active_ >= 0 && activeView && activeView->Doc() &&
+                          !splitPath_.empty();
+        float splitX = splitShown ? std::floor(viewW * 0.5f) : viewW;
+        bool leftFocused = !splitShown || focusedPane_ == 0;
+        bool rightFocused = splitShown && focusedPane_ == 1;
+
         struct TabDesc {
             int index = -1;
+            int token = -1;
             bool home = false;
             bool active = false;
             bool dirty = false;
@@ -5623,6 +5666,7 @@ private:
         auto add = [&](int index, bool home, bool active, std::wstring title) {
             TabDesc d;
             d.index = index;
+            d.token = index;
             d.home = home;
             d.active = active;
             d.dirty = !home && TabIsDirty(index);
@@ -5636,75 +5680,109 @@ private:
         for (size_t i = 0; i < tabs_.size(); i++)
             add((int)i, false, active_ == (int)i, TabTitle(tabs_[i]));
 
+        float leftRight = splitShown ? splitX - 6.0f : viewW;
         float total = 0;
         for (auto& d : desc) total += d.width + 2.0f;
         tabTotal_ = total;
-        float maxScroll = std::max(0.0f, tabTotal_ - (viewW - 56.0f));
+        float maxScroll = std::max(0.0f, tabTotal_ - std::max(80.0f, leftRight - 44.0f));
         tabScroll_ = Clampf(tabScroll_, 0.0f, maxScroll);
 
         tabHits_.clear();
         float x = 44.0f - tabScroll_;
+        auto drawTabContent = [&](const TabDesc& d, const DRect& r, bool strong, bool softActive,
+                                  int token, bool splitTab, const std::wstring& tooltip) {
+            float hover = HoverLevel(TabHoverKey(token));
+            if (strong) {
+                c.FillRound(r.x, r.y, r.w, r.h, 8, p.paperBg);
+                c.StrokeRound(r.x, r.y, r.w, r.h, 8, p.chromeBorder);
+            } else if (softActive || hover > 0.01f) {
+                Color bg = softActive ? p.chromeHover : p.chromeHover;
+                if (!softActive) bg.a *= hover;
+                else bg.a = std::max(bg.a, 0.55f);
+                c.FillRound(r.x, r.y, r.w, r.h, 8, bg);
+                if (softActive) c.StrokeRound(r.x, r.y, r.w, r.h, 8, p.chromeBorder);
+            }
+            float leftPad = d.home ? 34.0f : 14.0f;
+            float rightReserve = d.home ? 12.0f : 40.0f;
+            if (d.home) {
+                c.DrawIcon(L"\uE80F", r.x + 11, r.y, 18, r.h, 13,
+                           strong ? p.fg : p.muted);
+            }
+            float dotReserve = d.dirty ? 10.0f : 0.0f;
+            float textW = std::max(20.0f, r.w - leftPad - rightReserve - dotReserve);
+            c.DrawText(FitText(c, d.title, 12.5f, strong, textW), r.x + leftPad, r.y, textW,
+                       r.h, 12.5f, strong ? p.fg : p.muted, strong, false,
+                       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                       false);
+            if (d.dirty) {
+                Color dotColor = strong ? p.accent : p.muted;
+                c.FillCircle(r.x + r.w - 43.0f, r.y + r.h * 0.5f, 3.2f, dotColor);
+            }
+            DRect closeR{};
+            if (!d.home) {
+                closeR = { r.x + r.w - 34, r.y + (r.h - 30) / 2, 30, 30 };
+                float ch = HoverLevel(TabCloseKey(token));
+                if (ch > 0.01f) {
+                    Color cb = p.chromeHover;
+                    cb.a *= ch;
+                    c.FillRound(closeR.x, closeR.y, closeR.w, closeR.h, 6, cb);
+                }
+                Color closeFg = MixColor(p.muted, p.fg, ch);
+                c.DrawText(L"×", closeR.x, closeR.y - 1, closeR.w, closeR.h, 15.0f,
+                           closeFg, false, false,
+                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                           false);
+            }
+            TabHit hit;
+            hit.index = d.index;
+            hit.token = token;
+            hit.home = d.home;
+            hit.split = splitTab;
+            hit.rect = r;
+            hit.closeRect = closeR;
+            tabHits_.push_back(hit);
+        };
         for (auto& d : desc) {
             DRect r{ x, 4, d.width, kTabStripH - 5.0f };
-            if (r.x + r.w > 40 && r.x < viewW) {
-                float hover = HoverLevel(TabHoverKey(d.index));
-                if (d.active) {
-                    c.FillRound(r.x, r.y, r.w, r.h, 8, p.paperBg);
-                    c.StrokeRound(r.x, r.y, r.w, r.h, 8, p.chromeBorder);
-                } else if (hover > 0.01f) {
-                    Color bg = p.chromeHover;
-                    bg.a *= hover;
-                    c.FillRound(r.x, r.y, r.w, r.h, 8, bg);
-                }
-                float leftPad = d.home ? 34.0f : 14.0f;
-                float rightReserve = d.home ? 12.0f : 40.0f;
-                if (d.home) {
-                    c.DrawIcon(L"\uE80F", r.x + 11, r.y, 18, r.h, 13,
-                               d.active ? p.fg : p.muted);
-                }
-                float dotReserve = d.dirty ? 10.0f : 0.0f;
-                float textW = std::max(20.0f, r.w - leftPad - rightReserve - dotReserve);
-                c.DrawText(FitText(c, d.title, 12.5f, d.active, textW), r.x + leftPad, r.y, textW,
-                           r.h, 12.5f, d.active ? p.fg : p.muted, d.active, false,
-                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                           false);
-                if (d.dirty) {
-                    Color dotColor = d.active ? p.accent : p.muted;
-                    c.FillCircle(r.x + r.w - 43.0f, r.y + r.h * 0.5f, 3.2f, dotColor);
-                }
-                DRect closeR{};
-                if (!d.home) {
-                    closeR = { r.x + r.w - 34, r.y + (r.h - 30) / 2, 30, 30 };
-                    float ch = HoverLevel(TabCloseKey(d.index));
-                    if (ch > 0.01f) {
-                        Color cb = p.chromeHover;
-                        cb.a *= ch;
-                        c.FillRound(closeR.x, closeR.y, closeR.w, closeR.h, 6, cb);
-                    }
-                    Color closeFg = MixColor(p.muted, p.fg, ch);
-                    c.DrawText(L"×", closeR.x, closeR.y - 1, closeR.w, closeR.h, 15.0f,
-                               closeFg, false, false,
-                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                               false);
-                }
-                TabHit hit;
-                hit.index = d.index;
-                hit.home = d.home;
-                hit.rect = r;
-                hit.closeRect = closeR;
-                tabHits_.push_back(hit);
+            if (r.x + r.w > 40 && r.x < leftRight) {
+                bool strong = d.active && leftFocused;
+                bool softActive = d.active && !leftFocused;
+                float drawW = r.w;
+                // Clip the final visible tab at the split divider by narrowing its rect.
+                if (splitShown && r.x + drawW > leftRight) drawW = std::max(0.0f, leftRight - r.x);
+                DRect clipped{ r.x, r.y, drawW, r.h };
+                if (drawW > 8.0f) drawTabContent(d, clipped, strong, softActive, d.token, false, L"");
             }
             x += d.width + 2.0f;
         }
-        // No underline indicator: the elevated active tab card is the Edge-style cue.
+
+        if (splitShown) {
+            // VS Code style tab groups: a thin splitter separates the two panes,
+            // and each pane owns the elevated active-tab cue for its own group.
+            float lineX = splitX - 2.0f;
+            c.FillRect(lineX, 7.0f, 1.0f, kTabStripH - 14.0f, p.chromeBorder);
+            std::wstring title = PathName(splitPath_);
+            if (title.empty()) title = L"右侧文档";
+            TabDesc rd;
+            rd.index = -2;
+            rd.token = 5000;
+            rd.dirty = splitView_ && splitView_->HasUnsavedNotes();
+            rd.title = title;
+            rd.width = Clampf(c.MeasureText(title, 12.5f, rightFocused, false, rightFocused ? 600 : 400, false) + 58.0f,
+                              136.0f, std::min(236.0f, std::max(120.0f, viewW - splitX - 16.0f)));
+            DRect r{ splitX + 6.0f, 4, rd.width, kTabStripH - 5.0f };
+            if (r.x + r.w > viewW - 4.0f) r.w = std::max(0.0f, viewW - 4.0f - r.x);
+            if (r.w > 8.0f) drawTabContent(rd, r, rightFocused, false, rd.token, true, splitPath_);
+        }
+        // No underline indicator: the elevated active tab card is the VS Code/Edge-style cue.
     }
 
-    static int TabHoverKey(int index) { return 100000 + index + 1; }
-    static int TabCloseKey(int index) { return 200000 + index + 1; }
+    static int TabHoverKey(int token) { return 100000 + token + 10; }
+    static int TabCloseKey(int token) { return 200000 + token + 10; }
 
     bool HoverIsOn(int key) const {
-        if (key >= 200000) return hoverTabClose_ && hoverTab_ == key - 200001;
-        if (key >= 100000) return hoverTab_ == key - 100001;
+        if (key >= 200000) return hoverTabClose_ && TabCloseKey(hoverTab_) == key;
+        if (key >= 100000) return TabHoverKey(hoverTab_) == key;
         return hoverCmd_ == key;
     }
 
@@ -5725,8 +5803,8 @@ private:
             return;
         }
         if (hoverCmd_ > 0) hoverFades_.try_emplace(hoverCmd_, 0.0f);
-        if (hoverTab_ > -2) hoverFades_.try_emplace(TabHoverKey(hoverTab_), 0.0f);
-        if (hoverTab_ > -2 && hoverTabClose_)
+        if (hoverTab_ != -2) hoverFades_.try_emplace(TabHoverKey(hoverTab_), 0.0f);
+        if (hoverTab_ != -2 && hoverTabClose_)
             hoverFades_.try_emplace(TabCloseKey(hoverTab_), 0.0f);
         if (!hoverFades_.empty() && !hoverTimer_) {
             hoverLast_ = GetTickCount64();
@@ -5955,7 +6033,10 @@ private:
         GetClientRect(hwnd_, &rc);
         float scale = GetDpiForWindow(hwnd_) / 96.0f;
         float viewW = scale > 0 ? rc.right / scale : 0.0f;
-        float maxScroll = std::max(0.0f, tabTotal_ - std::max(200.0f, viewW - 56.0f));
+        bool splitShown = split_ && !presentation_ && active_ >= 0 && ActiveView() && ActiveView()->Doc() &&
+                          !splitPath_.empty();
+        float groupW = splitShown ? std::floor(viewW * 0.5f) : viewW;
+        float maxScroll = std::max(0.0f, tabTotal_ - std::max(80.0f, groupW - 50.0f));
         float before = tabScroll_;
         tabScroll_ = Clampf(tabScroll_ + delta, 0, maxScroll);
         if (tabScroll_ != before) InvalidateChrome();
@@ -6000,7 +6081,7 @@ private:
     std::wstring splitTargetPath_;
     SpeechReader speech_;
     UINT_PTR speechTimer_ = 0;
-    int focusedPane_ = 0;
+    mutable int focusedPane_ = 0;
     bool presentation_ = false;
     DWORD savedStyle_ = 0;
     WINDOWPLACEMENT savedPlacement_{};
