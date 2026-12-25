@@ -450,12 +450,14 @@ bool DocView::SaveNotes(std::wstring* error) {
     std::wstring tmp = path + L".tmp";
     if (!WriteTextFile(tmp, text)) {
         if (error) *error = L"无法写入笔记文件";
+        SaveNotesDraft();
         return false;
     }
     if (!MoveFileExW(tmp.c_str(), path.c_str(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
         if (error) *error = L"无法替换笔记文件（可能被占用）";
+        SaveNotesDraft();
         return false;
     }
     DiscardNotesDraft();
@@ -2984,7 +2986,7 @@ void DocView::PaintInkToolbar(Canvas& c) {
         }
         std::wstring countLabel = L"已选 " + std::to_wstring(inkSelection_.size()) + L" 项";
         float countW = hasSel ? c.MeasureText(countLabel, 12.0f, false, false, 1000.0f, false) : 0.0f;
-        const float sPadX = 10.0f, sPadY = 5.0f, sChipH = 34.0f, sGap = 4.0f;
+        const float sPadX = 10.0f, sPadY = 5.0f, sChipH = 36.0f, sGap = 5.0f;
         float avail = std::max(240.0f, std::min(720.0f, viewW - margin * 2.0f));
         float n = (float)specs.size();
         float fixedW = sPadX * 2.0f + (hasSel ? countW + 12.0f + 1.0f + 10.0f : 0.0f) +

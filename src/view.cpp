@@ -2255,8 +2255,11 @@ void DocView::PaintError(Canvas& c) {
                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
     c.DrawText(errorPath_, cardX + 30, cardY + 218, cardW - 60, 20, 11.5f, c.palette().muted, false, true,
                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
+    c.DrawText(L"请检查文件是否存在、是否有读取权限，或尝试用系统默认程序打开。",
+               cardX + 30, cardY + 242, cardW - 60, 18, 10.5f, c.palette().muted, false, false,
+               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
 
-    float by = cardY + 264, bh = 38;
+    float by = cardY + 268, bh = 38;
     errorOpenRect_ = { cardX + 30, by, 148, bh };
     c.FillRound(errorOpenRect_.x, errorOpenRect_.y, errorOpenRect_.w, errorOpenRect_.h, 7, c.palette().accent);
     c.DrawText(L"打开其他文件", errorOpenRect_.x, by + 1, errorOpenRect_.w, bh - 2, 13, HexColor(L"#FFFFFF"), true, false,

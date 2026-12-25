@@ -16,6 +16,7 @@ struct FlyoutItem {
     int id = 0;              // 0 = separator
     std::wstring text;
     bool enabled = true;
+    std::wstring hint;       // Optional right-aligned hint, e.g. disabled reason.
 };
 
 // Shows a custom menu below/above anchor. The menu stays open while the

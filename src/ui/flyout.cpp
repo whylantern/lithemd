@@ -96,10 +96,22 @@ void FlyoutPaint(FlyoutState& s) {
         }
         DRect r{ (float)kPad, y, w - kPad * 2, (float)kItemH };
         s.rects[i] = r;
-        s.selectable.push_back((int)i);
+        if (item.enabled) s.selectable.push_back((int)i);
         bool hovered = s.hover == (int)i;
         if (hovered) s.canvas.FillRound(r.x, r.y + 2, r.w, r.h - 4, 6, p.hover);
-        s.canvas.DrawText(item.text, r.x + 12, r.y, r.w - 24, r.h, 12,
+        float hintW = 0.0f;
+        if (!item.hint.empty()) {
+            hintW = std::min(r.w * 0.55f,
+                             s.canvas.MeasureText(item.hint, 10.5f, false, false, 180.0f, false));
+            Color hintColor = p.muted;
+            hintColor.a *= item.enabled ? 0.78f : 0.64f;
+            s.canvas.DrawText(item.hint, r.x + r.w - 12.0f - hintW, r.y, hintW, r.h,
+                              10.5f, hintColor, false, false,
+                              DWRITE_TEXT_ALIGNMENT_TRAILING,
+                              DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        }
+        float textW = std::max(24.0f, r.w - 24.0f - (hintW > 0.0f ? hintW + 8.0f : 0.0f));
+        s.canvas.DrawText(item.text, r.x + 12, r.y, textW, r.h, 12,
                           item.enabled ? p.fg : p.muted, false, false,
                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                           false);
@@ -120,6 +132,13 @@ void SelectNext(FlyoutState& s, int dir) {
     InvalidateRect(s.menu, nullptr, FALSE);
 }
 
+void SelectEdge(FlyoutState& s, bool last) {
+    if (s.selectable.empty()) return;
+    s.selected = last ? s.selectable.back() : s.selectable.front();
+    s.hover = s.selected;
+    InvalidateRect(s.menu, nullptr, FALSE);
+}
+
 void CloseFlyout(FlyoutState& s, int result) {
     if (s.done) return;
     s.result = result;
@@ -134,7 +153,7 @@ LRESULT CALLBACK CatcherProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         s = reinterpret_cast<FlyoutState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(s));
     }
-    if (s && msg == WM_LBUTTONDOWN) {
+    if (s && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)) {
         CloseFlyout(*s, 0);
         return 0;
     }
@@ -193,11 +212,20 @@ LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP:
+            CloseFlyout(*s, 0);
+            return 0;
         case WM_KEYDOWN:
             if (wp == VK_ESCAPE) CloseFlyout(*s, 0);
-            else if (wp == VK_DOWN) SelectNext(*s, 1);
-            else if (wp == VK_UP) SelectNext(*s, -1);
-            else if (wp == VK_RETURN) {
+            else if (wp == VK_DOWN || wp == VK_RIGHT) SelectNext(*s, 1);
+            else if (wp == VK_UP || wp == VK_LEFT) SelectNext(*s, -1);
+            else if (wp == VK_TAB) {
+                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                SelectNext(*s, shift ? -1 : 1);
+            } else if (wp == VK_HOME) SelectEdge(*s, false);
+            else if (wp == VK_END) SelectEdge(*s, true);
+            else if (wp == VK_RETURN || wp == VK_SPACE) {
                 if (s->selected >= 0 && s->selected < (int)s->items.size() &&
                     s->items[(size_t)s->selected].enabled)
                     CloseFlyout(*s, s->items[(size_t)s->selected].id);
@@ -271,15 +299,25 @@ int ShowFlyout(HWND owner, const std::wstring& theme, const RECT& anchor,
     state.items = items;
     int firstSelectable = -1;
     for (int i = 0; i < (int)items.size(); ++i) {
-        if (items[(size_t)i].id != 0) { firstSelectable = i; break; }
+        if (items[(size_t)i].id != 0 && items[(size_t)i].enabled) { firstSelectable = i; break; }
     }
     state.selected = firstSelectable;
     state.hover = firstSelectable;
 
     int height = kPad * 2;
-    for (auto& item : items) height += item.id == 0 ? kSeparatorH : kItemH;
+    float widthDip = (float)kMenuW;
+    for (auto& item : items) {
+        if (item.id == 0) { height += kSeparatorH; continue; }
+        height += kItemH;
+        float est = 36.0f;
+        if (!item.text.empty()) est += item.text.size() * 11.5f;
+        if (!item.hint.empty()) est += item.hint.size() * 9.5f + 20.0f;
+        widthDip = std::max(widthDip, est);
+    }
+    widthDip = std::min(widthDip, 340.0f);
     float scale = FlyoutScale(owner);
-    int mw = (int)std::lround(kMenuW * scale);
+    int mw = (int)std::lround(widthDip * scale);
+    HWND previousFocus = GetFocus();
     int mh = (int)std::lround(height * scale);
     RECT orc{};
     GetWindowRect(owner, &orc);
@@ -329,6 +367,11 @@ int ShowFlyout(HWND owner, const std::wstring& theme, const RECT& anchor,
     }
     if (state.catcher && IsWindow(state.catcher)) DestroyWindow(state.catcher);
     SetForegroundWindow(owner);
+    if (previousFocus && IsWindow(previousFocus) && previousFocus != state.catcher &&
+        previousFocus != owner)
+        SetFocus(previousFocus);
+    else
+        SetFocus(owner);
     return state.result;
 }
 

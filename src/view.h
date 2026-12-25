@@ -763,11 +763,14 @@ private:
     LRESULT Handle(UINT, WPARAM, LPARAM);
     void Paint();
     void UpdateScroll();
+    void EnsureRowVisible(int row);
+    void ActivateRow(int row);
     HWND hwnd_ = nullptr;
     std::vector<Heading> items_;
     int active_ = -1;
     int hover_ = -1;
     int scroll_ = 0;
+    bool focused_ = false;
     bool dark_ = false;
     std::wstring theme_ = L"blue";
     std::function<void(int)> callback_;

@@ -234,6 +234,7 @@ struct HeaderBtn {
     bool enabled = true;
     bool dropdown = false;
     int priority = 50; // lower number = keep longer when the window is narrow
+    std::wstring disabledReason;
 };
 
 std::wstring FitText(Canvas& c, const std::wstring& text, float size, bool bold, float maxWidth) {
@@ -1602,7 +1603,7 @@ void SettingsWindow::Paint() {
 
     c.FillRect(24, 1564, w - 48, 1, p.border);
     c.DrawText(L"阅读版式", 24, 1576, 220, 22, 13, p.fg, true);
-    AddBtn(57, 500, 1570, 214, 30,
+    AddBtn(57, std::max(24.0f, w - 244.0f), 1570, 214, 30,
            settings_->restoreSession ? L"启动恢复上次会话：开" : L"启动恢复上次会话：关",
            settings_->restoreSession);
     c.DrawText(L"字号", 24, 1606, 60, 20, 11.5f, p.muted);
@@ -2733,6 +2734,7 @@ private:
         DocLanguage language = DocLanguage::Auto;
         bool error = false;
         bool externalChange = false;
+        bool draftNoticeShown = false;
     };
 
     struct TabHit {
@@ -2895,7 +2897,8 @@ private:
                 if (hover != hoverTab_ || close != hoverTabClose_) {
                     hoverTab_ = hover;
                     hoverTabClose_ = close;
-                    UpdateTabTooltip(hover);
+                    hoverTipCmd_ = 0;
+                    UpdateTabTooltip(hover, close);
                     changed = true;
                 }
                 if (hoverCmd_ != 0) {
@@ -2912,15 +2915,25 @@ private:
                 if (hoverTab_ != -2) {
                     hoverTab_ = -2;
                     hoverTabClose_ = false;
-                    if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
+                    hoverTipCmd_ = 0;
+                    UpdateTooltipArea(DRect{}, L"");
                     changed = true;
                 }
                 int hover = 0;
-                for (auto& b : buttons_)
-                    if (b.enabled && b.rect.Contains(x, y)) { hover = b.cmd; break; }
+                int tipCmd = 0;
+                for (auto& b : buttons_) {
+                    if (!b.rect.Contains(x, y)) continue;
+                    tipCmd = b.cmd;
+                    if (b.enabled) hover = b.cmd;
+                    break;
+                }
                 if (hover != hoverCmd_) {
                     hoverCmd_ = hover;
                     changed = true;
+                }
+                if (tipCmd != hoverTipCmd_) {
+                    hoverTipCmd_ = tipCmd;
+                    UpdateToolbarTooltip(tipCmd);
                 }
                 if (changed) {
                     SyncHoverAnim();
@@ -2936,7 +2949,8 @@ private:
             hoverCmd_ = 0;
             hoverTab_ = -2;
             hoverTabClose_ = false;
-            if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
+            hoverTipCmd_ = 0;
+            UpdateTooltipArea(DRect{}, L"");
             SyncHoverAnim();
             InvalidateChrome();
             return 0;
@@ -2977,10 +2991,15 @@ private:
                 return 0;
             }
             for (auto& b : buttons_) {
-                if (b.enabled && b.rect.Contains(x, y)) {
+                if (!b.rect.Contains(x, y)) continue;
+                if (b.enabled) {
                     Command(b.cmd);
-                    return 0;
+                } else {
+                    std::wstring reason = b.disabledReason.empty() ? TranslateUi(L"当前不可用")
+                                                                    : TranslateUi(b.disabledReason);
+                    ShowToast(reason);
                 }
+                return 0;
             }
             return 0;
         }
@@ -3032,7 +3051,13 @@ private:
             return 0;
         }
         case WM_ACTIVATE:
-            if (LOWORD(wp) != WA_INACTIVE && active_ >= 0 && !loading_) {
+            if (LOWORD(wp) == WA_INACTIVE) {
+                hoverCmd_ = 0;
+                hoverTipCmd_ = 0;
+                UpdateTooltipArea(DRect{}, L"");
+                return 0;
+            }
+            if (active_ >= 0 && !loading_) {
                 Tab& t = tabs_[(size_t)active_];
                 uint64_t now = FileWriteTimeUtc(t.path);
                 if (now && t.fileTime && now != t.fileTime) {
@@ -3307,6 +3332,11 @@ private:
         if (GetKeyState(VK_CONTROL) & 0x8000) mods |= ShortcutCtrl;
         if (GetKeyState(VK_MENU) & 0x8000) mods |= ShortcutAlt;
         if (GetKeyState(VK_SHIFT) & 0x8000) mods |= ShortcutShift;
+        HWND focus = GetFocus();
+        if (outline_.hwnd() && focus == outline_.hwnd() && mods == 0 &&
+            (vk == VK_UP || vk == VK_DOWN || vk == VK_HOME || vk == VK_END ||
+             vk == VK_PRIOR || vk == VK_NEXT || vk == VK_RETURN || vk == VK_SPACE))
+            return false;
         if (toolbarFocusActive_ && msg.hwnd == hwnd_ && HandleToolbarFocusKey(vk, mods)) return true;
         for (auto& binding : shortcuts_) {
             if (binding.key.mods != mods || binding.key.vk != vk) continue;
@@ -3458,11 +3488,11 @@ private:
                 splitPath_.clear();
                 UpdateSplitContent();
                 LayoutChildren();
+                ApplyPendingSplitView();
                 InvalidateChrome();
             }
             break;
-        case CMD_SPLIT_CHOOSE: OpenSplitFileDialog(); break;
-        case CMD_READ_ALOUD: StartSpeech(); break;
+        case CMD_SPLIT_CHOOSE:        case CMD_READ_ALOUD: StartSpeech(); break;
         case CMD_SPEECH_PAUSE: ToggleSpeechPause(); break;
         case CMD_SPEECH_STOP: StopSpeech(); break;
         case CMD_PRESENT: TogglePresentation(); break;
@@ -3546,6 +3576,8 @@ private:
                     ShowToast(TranslateUi(L"笔记已保存"));
                     InvalidateChrome();
                 }
+            } else {
+                ShowToast(TranslateUi(L"没有需要保存的更改"));
             }
             break;
         case CMD_PASTE_INK:
@@ -3566,8 +3598,7 @@ private:
         case CMD_FIND: {
             DocView* v = ActiveView();
             if (v && v->CanSearchText()) {
-                if (v->FindVisible()) v->CloseFindBar();
-                else v->OpenFindBar();
+                v->OpenFindBar();
                 InvalidateChrome();
             } else {
                 ShowToast(TranslateUi(L"当前格式不支持分页文本查找"));
@@ -3762,14 +3793,30 @@ private:
             if ((int)i == active_) state.active = (int)state.tabs.size();
             SessionTabState tab;
             tab.path = tabs_[i].path;
-            tab.view = CaptureViewState(tabs_[i].view.get());
+            std::wstring key = SessionKey(tab.path);
+            auto pv = pendingTabViews_.find(key);
+            if (pv != pendingTabViews_.end()) {
+                tab.view = pv->second;
+            } else {
+                tab.view = CaptureViewState(tabs_[i].view.get());
+                auto pr = pendingReadingPositions_.find(key);
+                if (pr != pendingReadingPositions_.end())
+                    tab.view.scroll = std::clamp(pr->second, 0.0, 1.0);
+            }
             state.tabs.push_back(std::move(tab));
         }
         state.split = split_ && splitView_ && splitView_->Doc() && !splitPath_.empty();
         if (state.split) {
             state.splitPinned = splitPinned_;
             state.splitPath = splitPinned_ && !splitTargetPath_.empty() ? splitTargetPath_ : splitPath_;
-            state.splitView = CaptureViewState(splitView_.get());
+            if (hasPendingSplitView_ && !pendingSplitKey_.empty() &&
+                SessionKey(state.splitPath) == pendingSplitKey_)
+                state.splitView = pendingSplitView_;
+            else {
+                state.splitView = CaptureViewState(splitView_.get());
+                if (pendingSplitScroll_ >= 0)
+                    state.splitView.scroll = std::clamp(pendingSplitScroll_, 0.0, 1.0);
+            }
         }
         state.Save(sessionPath_);
     }
@@ -3780,11 +3827,17 @@ private:
         if (!state.valid || state.tabs.empty()) return false;
         restoringSession_ = true;
         pendingTabViews_.clear();
+        pendingReadingPositions_.clear();
         hasPendingSplitView_ = false;
         pendingSplitKey_.clear();
         std::wstring activeSavedPath;
-        if (state.active >= 0 && state.active < (int)state.tabs.size())
+        SessionViewState activeSavedView;
+        bool hasActiveSavedView = false;
+        if (state.active >= 0 && state.active < (int)state.tabs.size()) {
             activeSavedPath = SessionKey(state.tabs[(size_t)state.active].path);
+            activeSavedView = state.tabs[(size_t)state.active].view;
+            hasActiveSavedView = true;
+        }
         for (const auto& saved : state.tabs) {
             std::wstring path = AbsolutePath(saved.path);
             if (path.empty() || !FileExists(path)) continue;
@@ -3799,6 +3852,7 @@ private:
             active_ = -1;
             restoringSession_ = false;
             pendingTabViews_.clear();
+            pendingReadingPositions_.clear();
             hasPendingSplitView_ = false;
             pendingSplitKey_.clear();
             return false;
@@ -3821,16 +3875,30 @@ private:
                 }
             }
         }
+        if (target < 0 && !activeSavedPath.empty() && !tabs_.empty()) target = 0;
         if (target >= 0) SwitchTab(target);
         if (state.split && active_ >= 0) {
             if (state.splitPinned && hasPendingSplitView_) SetSplitPath(state.splitPath);
             else if (!state.splitPinned) ToggleSplit();
+            // The split layout already resized the left view, so a scroll
+            // fraction restored before it was applied to the wider single-pane
+            // layout. Re-apply after the split layout settles.
+            if (hasActiveSavedView && !activeSavedPath.empty() &&
+                SessionKey(ActivePath()) == activeSavedPath &&
+                active_ < (int)tabs_.size() && tabs_[(size_t)active_].view)
+                ApplyViewState(tabs_[(size_t)active_].view.get(), activeSavedView);
         }
         restoringSession_ = false;
         pendingTabViews_.erase(SessionKey(activeSavedPath));
         hasPendingSplitView_ = false;
         pendingSplitKey_.clear();
         return true;
+    }
+
+    void MaybeNotifyDraftRestored(Tab& tab) {
+        if (!tab.view || !tab.view->NotesDraftRestored() || tab.draftNoticeShown) return;
+        tab.draftNoticeShown = true;
+        ShowToast(TranslateUi(L"已恢复上次未保存的批注草稿，可保存后继续编辑"), 3800);
     }
 
     void RememberReadingPosition(DocView* view, const std::wstring& path) {
@@ -3843,11 +3911,46 @@ private:
 
     void RememberTabPosition(int index) {
         if (index < 0 || index >= (int)tabs_.size()) return;
-        RememberReadingPosition(tabs_[(size_t)index].view.get(), tabs_[(size_t)index].path);
+        const std::wstring& path = tabs_[(size_t)index].path;
+        std::wstring key = SessionKey(path);
+        auto pv = pendingTabViews_.find(key);
+        if (pv != pendingTabViews_.end()) {
+            positions_.Set(path, std::clamp(pv->second.scroll, 0.0, 1.0));
+            positions_.Save(positionsPath_);
+            return;
+        }
+        auto pr = pendingReadingPositions_.find(key);
+        if (pr != pendingReadingPositions_.end()) {
+            positions_.Set(path, std::clamp(pr->second, 0.0, 1.0));
+            positions_.Save(positionsPath_);
+            return;
+        }
+        RememberReadingPosition(tabs_[(size_t)index].view.get(), path);
     }
 
     void RememberAllReadingPositions() {
-        for (auto& tab : tabs_) RememberReadingPosition(tab.view.get(), tab.path);
+        bool any = false;
+        for (size_t i = 0; i < tabs_.size(); i++) {
+            const std::wstring& path = tabs_[i].path;
+            if (path.empty()) continue;
+            std::wstring key = SessionKey(path);
+            double fraction = -1.0;
+            auto pv = pendingTabViews_.find(key);
+            if (pv != pendingTabViews_.end()) {
+                fraction = std::clamp(pv->second.scroll, 0.0, 1.0);
+            } else {
+                auto pr = pendingReadingPositions_.find(key);
+                if (pr != pendingReadingPositions_.end())
+                    fraction = std::clamp(pr->second, 0.0, 1.0);
+                else if (tabs_[i].view)
+                    fraction = tabs_[i].view->ScrollFraction();
+            }
+            if (fraction >= 0) {
+                positions_.Set(path, fraction);
+                any = true;
+            }
+        }
+        if (any) positions_.Save(positionsPath_);
     }
 
     void NextTab(int dir) {
@@ -3883,11 +3986,21 @@ private:
         LayoutChildren();
         if (active_ >= 0) {
             Tab& activeTab = tabs_[(size_t)active_];
-            auto pit = pendingTabViews_.find(SessionKey(activeTab.path));
+            std::wstring key = SessionKey(activeTab.path);
+            bool applied = false;
+            auto pit = pendingTabViews_.find(key);
             if (pit != pendingTabViews_.end() && activeTab.view) {
                 ApplyViewState(activeTab.view.get(), pit->second);
                 pendingTabViews_.erase(pit);
+                applied = true;
             }
+            auto rit = pendingReadingPositions_.find(key);
+            if (rit != pendingReadingPositions_.end()) {
+                if (!applied && activeTab.view)
+                    activeTab.view->RestoreScrollFraction(std::clamp(rit->second, 0.0, 1.0));
+                pendingReadingPositions_.erase(rit);
+            }
+            MaybeNotifyDraftRestored(activeTab);
         }
         UpdateTitle();
         UpdateOutline();
@@ -3895,6 +4008,7 @@ private:
         StartWatching();
         if (reloadAfter) Reload(true);
         UpdateSplitContent();
+        ApplyPendingSplitView();
         InvalidateChrome();
         if (DocView* v = ActiveView()) v->FocusView();
         SaveSession();
@@ -3963,11 +4077,15 @@ private:
 
     bool ConfirmSaveNotes(DocView* view) {
         if (!view || !view->HasUnsavedNotes() || !view->CanSaveNotes()) return true;
-        int result = MessageBoxW(hwnd_,
-            TranslateUi(L"当前文档有未保存的笔记。\n\n是否保存后再继续？").c_str(),
-            L"LitheMD", MB_YESNOCANCEL | MB_ICONWARNING);
-        if (result == IDCANCEL) return false;
-        if (result == IDNO) {
+        int result = lithemd::ui::ShowModal(
+            hwnd_, settings_.theme, TranslateUi(L"未保存的批注"),
+            TranslateUi(L"当前文档有未保存的批注。\n\n是否保存后再继续？"),
+            { { TranslateUi(L"取消"), false, false },
+              { TranslateUi(L"不保存"), false, true },
+              { TranslateUi(L"保存"), true, false } },
+            2, 0);
+        if (result == 0) return false;
+        if (result == 1) {
             view->DiscardNotesDraft();
             return true;
         }
@@ -3991,11 +4109,15 @@ private:
             if (tab.view && tab.view->HasUnsavedNotes() && tab.view->CanSaveNotes()) dirty = true;
         if (splitView_ && splitView_->HasUnsavedNotes() && splitView_->CanSaveNotes()) dirty = true;
         if (!dirty) return true;
-        int result = MessageBoxW(hwnd_,
-            TranslateUi(L"有标签页含未保存的笔记。\n\n是否保存全部笔记后退出？").c_str(),
-            L"LitheMD", MB_YESNOCANCEL | MB_ICONWARNING);
-        if (result == IDCANCEL) return false;
-        if (result == IDNO) {
+        int result = lithemd::ui::ShowModal(
+            hwnd_, settings_.theme, TranslateUi(L"未保存的批注"),
+            TranslateUi(L"部分标签页含未保存的批注。\n\n是否保存全部批注后退出？"),
+            { { TranslateUi(L"取消"), false, false },
+              { TranslateUi(L"不保存"), false, true },
+              { TranslateUi(L"保存"), true, false } },
+            2, 0);
+        if (result == 0) return false;
+        if (result == 1) {
             for (auto& tab : tabs_) if (tab.view) tab.view->DiscardNotesDraft();
             if (splitView_) splitView_->DiscardNotesDraft();
             return true;
@@ -4028,6 +4150,11 @@ private:
         if (!ConfirmSaveNotes(tabs_[(size_t)index].view.get())) return;
         if (index == active_ && speech_.Speaking()) StopSpeech();
         RememberTabPosition(index);
+        std::wstring closingKey = SessionKey(tabs_[(size_t)index].path);
+        if (!closingKey.empty()) {
+            pendingTabViews_.erase(closingKey);
+            pendingReadingPositions_.erase(closingKey);
+        }
         int old = active_;
         DestroyWindow(tabs_[(size_t)index].view->hwnd());
         tabs_.erase(tabs_.begin() + index);
@@ -4045,6 +4172,7 @@ private:
         workspace_.SetActivePath(ActivePath(), false);
         StartWatching();
         UpdateSplitContent();
+        ApplyPendingSplitView();
         InvalidateChrome();
         if (DocView* v = ActiveView()) v->FocusView();
         SaveSession();
@@ -4077,45 +4205,60 @@ private:
         int contentBodyY = presentation_ ? 0 : bodyY;
         int contentBodyH = presentation_ ? (int)rc.bottom : bodyH;
 
-        auto setVisible = [](HWND child, bool show) {
+        // Batch child placement so tab/split/sidebar changes don't repaint
+        // every visible pane several times at intermediate sizes.
+        HDWP hdwp = BeginDeferWindowPos(12);
+        auto place = [&](HWND child, int x, int y, int w, int h, bool show) {
             if (!child) return;
             bool visible = IsWindowVisible(child) != FALSE;
-            if (visible != show) ShowWindow(child, show ? SW_SHOW : SW_HIDE);
+            if (!show) {
+                if (!visible) return;
+                if (hdwp) {
+                    hdwp = DeferWindowPos(hdwp, child, nullptr, 0, 0, 0, 0,
+                                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE |
+                                              SWP_HIDEWINDOW);
+                } else {
+                    ShowWindow(child, SW_HIDE);
+                }
+                return;
+            }
+            UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if (!visible) flags |= SWP_SHOWWINDOW;
+            if (hdwp) {
+                hdwp = DeferWindowPos(hdwp, child, nullptr, x, y, w, h, flags);
+            } else {
+                MoveWindow(child, x, y, w, h, FALSE);
+                if (!visible) ShowWindow(child, SW_SHOW);
+            }
         };
         // Do not repaint every tab while the user is dragging the window edge.
         // Move only the active view; hidden tabs are laid out when activated.
-        int activeW = (split_ && !presentation_) ? contentW / 2 : contentW;
-        if (home_) {
-            if (active_ < 0)
-                MoveWindow(home_->hwnd(), contentX, contentBodyY, contentW, contentBodyH, FALSE);
-            setVisible(home_->hwnd(), active_ < 0);
-        }
+        // The home surface owns the whole content area: keep split state for
+        // the next tab, but don't paint a stale split pane over the home page.
+        bool splitShown = split_ && !presentation_ && active_ >= 0 && active && active->Doc();
+        int activeW = splitShown ? contentW / 2 : contentW;
+        if (home_)
+            place(home_->hwnd(), contentX, contentBodyY, contentW, contentBodyH, active_ < 0);
         for (size_t i = 0; i < tabs_.size(); i++) {
-            if ((int)i == active_ && tabs_[i].view)
-                MoveWindow(tabs_[i].view->hwnd(), contentX, contentBodyY, activeW, contentBodyH, FALSE);
-            if (tabs_[i].view)
-                setVisible(tabs_[i].view->hwnd(), (int)i == active_);
+            if (!tabs_[i].view) continue;
+            bool show = (int)i == active_;
+            place(tabs_[i].view->hwnd(), contentX, contentBodyY,
+                  activeW, contentBodyH, show);
         }
-        if (splitView_ && split_ && !presentation_) {
+        if (splitView_ && splitShown) {
             int leftW = contentW / 2;
             int rightW = contentW - leftW;
             if (DocView* v = ActiveView())
-                MoveWindow(v->hwnd(), contentX, contentBodyY, leftW, contentBodyH, FALSE);
-            MoveWindow(splitView_->hwnd(), contentX + leftW, contentBodyY, rightW, contentBodyH, FALSE);
-            setVisible(splitView_->hwnd(), true);
+                place(v->hwnd(), contentX, contentBodyY, leftW, contentBodyH, true);
+            place(splitView_->hwnd(), contentX + leftW, contentBodyY, rightW, contentBodyH, true);
         } else if (splitView_) {
-            setVisible(splitView_->hwnd(), false);
+            place(splitView_->hwnd(), 0, 0, 0, 0, false);
         }
-        if (workspace_.hwnd()) {
-            if (workspaceShown && !workspaceRail)
-                MoveWindow(workspace_.hwnd(), 0, bodyY, workspaceW, bodyH, FALSE);
-            setVisible(workspace_.hwnd(), workspaceShown && !workspaceRail);
-        }
-        if (outline_.hwnd()) {
-            if (outline)
-                MoveWindow(outline_.hwnd(), contentX + contentW, bodyY, outlineW, bodyH, FALSE);
-            setVisible(outline_.hwnd(), outline);
-        }
+        if (workspace_.hwnd())
+            place(workspace_.hwnd(), 0, bodyY, workspaceW, bodyH, workspaceShown && !workspaceRail);
+        if (outline_.hwnd())
+            place(outline_.hwnd(), contentX + contentW, bodyY, outlineW, bodyH, outline);
+        if (hdwp) EndDeferWindowPos(hdwp);
         if (outline && active && active->Doc()) outline_.SetItems(active->Doc()->outline);
         EnsureActiveTabVisible();
     }
@@ -4613,11 +4756,18 @@ private:
     }
 
     void ApplyPendingSplitView() {
-        if (!splitView_ || !splitView_->Doc() || !hasPendingSplitView_ || pendingSplitKey_.empty()) return;
-        if (split_ && !splitPath_.empty() && SessionKey(splitPath_) == pendingSplitKey_) {
+        if (!splitView_ || !splitView_->Doc()) return;
+        if (hasPendingSplitView_ && !pendingSplitKey_.empty() && split_ && !splitPath_.empty() &&
+            SessionKey(splitPath_) == pendingSplitKey_) {
             ApplyViewState(splitView_.get(), pendingSplitView_);
             hasPendingSplitView_ = false;
             pendingSplitKey_.clear();
+            pendingSplitScroll_ = -1;
+            return;
+        }
+        if (pendingSplitScroll_ >= 0 && split_ && !splitPath_.empty()) {
+            splitView_->RestoreScrollFraction(std::clamp(pendingSplitScroll_, 0.0, 1.0));
+            pendingSplitScroll_ = -1;
         }
     }
 
@@ -4627,6 +4777,7 @@ private:
         if (path.empty()) {
             splitView_->ClearDocument();
             splitPath_.clear();
+            pendingSplitScroll_ = -1;
             return;
         }
         if (_wcsicmp(splitPath_.c_str(), path.c_str()) == 0 && splitView_->Doc()) return;
@@ -4634,10 +4785,11 @@ private:
         TextEncoding encoding = TextEncoding::Auto;
         DocLanguage language = settings_.documentLanguage;
         std::unique_ptr<Document> doc = LoadDocument(path, err, encoding, language, false);
+        pendingSplitScroll_ = -1;
         if (doc) {
             splitView_->SetDocument(std::move(doc));
             double saved = positions_.Get(path);
-            if (saved >= 0) splitView_->RestoreScrollFraction(saved);
+            if (saved >= 0) pendingSplitScroll_ = saved;
         } else {
             splitView_->SetError(err.empty() ? L"无法打开该文件" : err, path, L"");
         }
@@ -4928,7 +5080,7 @@ private:
         if (doc) {
             tab.view->SetDocument(std::move(doc));
             double saved = positions_.Get(path);
-            if (saved >= 0) tab.view->RestoreScrollFraction(saved);
+            if (saved >= 0) pendingReadingPositions_[SessionKey(path)] = saved;
             if (addRecent) {
                 settings_.AddRecent(path);
                 if (home_) home_->SetRecent(settings_.recent);
@@ -4987,17 +5139,24 @@ private:
         std::wstring err;
         std::unique_ptr<Document> doc = LoadDocument(tab->path, err, tab->encoding, tab->language,
                                                       repairMojibake);
+        bool reloadOk = false;
         if (!doc) {
             tab->view->SetError(err.empty() ? L"无法重新加载该文件" : err, tab->path, SourceTextForError(tab->path));
             tab->error = true;
         } else {
             tab->fileTime = FileWriteTimeUtc(tab->path);
+            tab->draftNoticeShown = false;
             tab->view->SetDocument(std::move(doc), true, true);
             if (wasSource && tab->view->CanSource()) tab->view->SetSource(true);
             tab->error = false;
             tab->externalChange = false;
+            reloadOk = true;
         }
         loading_ = false;
+        if (reloadOk) {
+            if (!automatic) ShowToast(TranslateUi(L"已重新加载文档"));
+            MaybeNotifyDraftRestored(*tab);
+        }
         StartWatching();
         UpdateTitle();
         UpdateOutline();
@@ -5006,6 +5165,7 @@ private:
             UpdateSplitContent();
         }
         LayoutChildren();
+        ApplyPendingSplitView();
         InvalidateChrome();
     }
 
@@ -5117,7 +5277,8 @@ private:
         float y = (float)kTabStripH + (kToolbarH - h) * 0.5f;
         float lx = 12.0f;
         auto addLeft = [&](int cmd, float w, std::wstring text, std::wstring glyph = L"",
-                           bool active = false, bool enabled = true, bool dropdown = false) {
+                           bool active = false, bool enabled = true, bool dropdown = false,
+                           std::wstring disabledReason = L"") {
             HeaderBtn b;
             b.cmd = cmd;
             b.rect = { lx, y, w, h };
@@ -5126,17 +5287,19 @@ private:
             b.active = active;
             b.enabled = enabled;
             b.dropdown = dropdown;
+            b.disabledReason = std::move(disabledReason);
             buttons_.push_back(std::move(b));
             lx += w + 6.0f;
         };
-        addLeft(CMD_OPEN_MENU, 86, L"打开", L"\uE838", false, true, true);
-        addLeft(CMD_RELOAD, 70, L"刷新", L"\uE72C", false, active_ >= 0 && !ActivePath().empty());
+        addLeft(CMD_OPEN_MENU, 78, L"打开", L"\uE838", false, true, true);
+        addLeft(CMD_RELOAD, 64, L"刷新", L"\uE72C", false, active_ >= 0 && !ActivePath().empty(),
+                false, active_ >= 0 ? L"" : L"没有可刷新的文档");
         toolbarLeftEnd_ = lx - 6.0f;
 
         std::vector<HeaderBtn> right;
         auto addRight = [&](int cmd, float w, std::wstring text, std::wstring glyph = L"",
                             bool active = false, bool enabled = true, int priority = 50,
-                            bool dropdown = false) {
+                            bool dropdown = false, std::wstring disabledReason = L"") {
             HeaderBtn b;
             b.cmd = cmd;
             b.rect = { 0, y, w, h };
@@ -5146,6 +5309,7 @@ private:
             b.enabled = enabled;
             b.priority = priority;
             b.dropdown = dropdown;
+            b.disabledReason = std::move(disabledReason);
             right.push_back(std::move(b));
         };
         DocView* view = ActiveView();
@@ -5169,55 +5333,65 @@ private:
                      true, 25);
         }
         if (active_ >= 0 && view && view->Doc())
-            addRight(CMD_SPLIT_MENU, 70, L"分屏", L"", split_, true, 45, true);
+            addRight(CMD_SPLIT_MENU, 56, L"分屏", L"", split_, true, 45, true);
         if (speech_.Speaking()) {
             addRight(CMD_SPEECH_STOP, 62, L"停止", L"\uE71A", false, true, 61);
             addRight(CMD_SPEECH_PAUSE, 66, speech_.Paused() ? L"继续" : L"暂停",
                      speech_.Paused() ? L"\uE768" : L"\uE769", false, true, 62);
         } else if (view && view->CanReadText() && !editing) {
-            addRight(CMD_READ_ALOUD, 70, L"朗读", L"\uE767", false, true, 62);
+            addRight(CMD_READ_ALOUD, 62, L"朗读", L"\uE767", false, true, 62);
         }
         if (view && view->SupportsPagedReading() && !editing) {
             int current = view->CurrentPageNumber();
             int total = view->PageCount();
             std::wstring pageText = TranslateUi(L"第 ") + std::to_wstring(current) +
                                     L" / " + std::to_wstring(total) + TranslateUi(L" 页");
-            addRight(CMD_FIND, 68, L"查找", L"\uE721", view->FindVisible(), view->CanSearchText(), 68);
-            addRight(CMD_GOTO_PAGE, 98, pageText, L"", false, true, 67);
+            addRight(CMD_FIND, 64, L"查找", L"\uE721", view->FindVisible(), view->CanSearchText(), 50,
+                     false, view->CanSearchText() ? L"" : L"当前文档不支持文本查找");
+            addRight(CMD_GOTO_PAGE, 86, pageText, L"", false, true, 67);
             std::wstring fitLabel = L"视图";
             if (view->PageFitWidth()) fitLabel = L"适宽";
             else if (view->PageFitHeight()) fitLabel = L"适高";
             else if (view->PageFitWholePage()) fitLabel = L"整页";
-            addRight(CMD_VIEW_MENU, 76, fitLabel, L"", view->PageFit() != DocView::PageFitMode::Free,
+            addRight(CMD_VIEW_MENU, 64, fitLabel, L"", view->PageFit() != DocView::PageFitMode::Free,
                      true, 66, true);
-            addRight(CMD_TWO_PAGE, 64, L"双页", L"", view->TwoPage(), true, 65);
+            addRight(CMD_TWO_PAGE, 52, L"双页", L"", view->TwoPage(), true, 65);
         }
         addRight(CMD_ZOOM_OUT, 36, L"−", L"", false, true, 20);
         addRight(CMD_ZOOM_RESET, 54, std::to_wstring((int)std::lround(settings_.zoom * 100)) + L"%",
                  L"", false, true, 20);
         addRight(CMD_ZOOM_IN, 36, L"+", L"", false, true, 20);
         bool canInk = active_ < 0 || (view && (view->CanAnnotate() || !view->Doc()));
-        addRight(CMD_INK, 70, L"画笔", L"\uE70F", canInk && view && view->InkMode(), canInk, 70);
-        addRight(CMD_TOGGLE_ANNOTATIONS, 70, L"标注", L"", settings_.showAnnotations,
-                 active_ >= 0 && view && view->Doc(), 78);
-        addRight(CMD_TOC, 70, L"大纲", L"\uE8FD", outlineWanted_,
-                 active_ >= 0 && view && view->CanOutline(), 80);
-        addRight(CMD_SAVE_NOTES, 70, L"保存", L"\uE74E", false,
-                 view && ((view->IsEditing() && view->EditDirty()) ||
-                          (view->CanSaveNotes() && view->HasUnsavedNotes())),
-                 15);
-        addRight(CMD_EXPORT, 62, L"导出", L"", false, active_ >= 0 && view && view->Doc(), 60);
-        addRight(CMD_THEME, 78, settings_.dark ? L"浅色" : L"深色",
+        addRight(CMD_INK, 64, L"画笔", L"\uE70F", canInk && view && view->InkMode(), canInk, 60,
+                 false, canInk ? L"" : L"打开文档后可进入画笔模式");
+        bool annotationsEnabled = active_ >= 0 && view && view->Doc();
+        addRight(CMD_TOGGLE_ANNOTATIONS, 56, L"标注", L"",
+                 annotationsEnabled && settings_.showAnnotations, annotationsEnabled, 75, false,
+                 annotationsEnabled ? L"" : L"打开文档后可显示批注");
+        addRight(CMD_TOC, 64, L"大纲", L"\uE8FD", outlineWanted_,
+                 active_ >= 0 && view && view->CanOutline(), 76, false,
+                 active_ >= 0 && view && view->CanOutline() ? L"" : L"当前文档没有大纲");
+        bool canSave = view && ((view->IsEditing() && view->EditDirty()) ||
+                                (view->CanSaveNotes() && view->HasUnsavedNotes()));
+        addRight(CMD_SAVE_NOTES, 64, L"保存", L"\uE74E", false, canSave, 15, false,
+                 canSave ? L"" : L"没有需要保存的更改");
+        addRight(CMD_EXPORT, 52, L"导出", L"", false, active_ >= 0 && view && view->Doc(), 60,
+                 false, active_ >= 0 && view && view->Doc() ? L"" : L"打开文档后可导出");
+        addRight(CMD_THEME, 68, settings_.dark ? L"浅色" : L"深色",
                  settings_.dark ? L"\uE706" : L"\uE708", false, true, 55);
-        addRight(CMD_SETTINGS, 70, L"设置", L"\uE713", false, true, 10);
+        addRight(CMD_SETTINGS, 62, L"设置", L"\uE713", false, true, 10);
 
         // Keep the title pill readable on narrow windows; lower-priority actions
         // collapse first. Zoom, mode, save and settings stay visible.
         float minPill = 120.0f;
-        float available = std::max(0.0f, widthDip - 14.0f - toolbarLeftEnd_ - 12.0f - minPill);
+        const float btnGap = 2.0f;
+        // First keep every action visible and drop the decorative title pill.
+        // Only when even the compact icon+label row cannot fit do we hide
+        // lower-priority actions.
+        float available = std::max(0.0f, widthDip - 14.0f - toolbarLeftEnd_ - 12.0f);
         auto totalWidth = [&]() {
             float total = 0;
-            for (auto& b : right) total += b.rect.w + 4.0f;
+            for (auto& b : right) total += b.rect.w + btnGap;
             return total;
         };
         while (!right.empty() && totalWidth() > available) {
@@ -5227,6 +5401,9 @@ private:
                 if (right[(size_t)i].cmd == CMD_SAVE_NOTES ||
                     right[(size_t)i].cmd == CMD_SETTINGS)
                     continue;
+                // An open panel or active mode must keep its toggle reachable
+                // even on narrow windows; drop inactive secondary actions first.
+                if (right[(size_t)i].active) continue;
                 if (right[(size_t)i].priority > worstPriority) {
                     worstPriority = right[(size_t)i].priority;
                     drop = i;
@@ -5240,7 +5417,7 @@ private:
         for (auto it = right.rbegin(); it != right.rend(); ++it) {
             rx -= it->rect.w;
             it->rect.x = rx;
-            rx -= 4.0f;
+            rx -= btnGap;
         }
         toolbarRightStart_ = rx;
         // Zoom group sits on a subtle field surface like Edge's PDF zoom cluster.
@@ -5298,10 +5475,95 @@ private:
         }
     }
 
-    void UpdateTabTooltip(int index) {
+    bool TabIsDirty(int index) const {
+        if (index < 0 || index >= (int)tabs_.size()) return false;
+        DocView* v = tabs_[(size_t)index].view.get();
+        if (!v) return false;
+        if (v->HasUnsavedNotes() && v->CanSaveNotes()) return true;
+        return v->IsEditing() && v->EditDirty();
+    }
+
+    std::wstring ShortcutTextForCommand(int cmd) const {
+        int lookup = cmd;
+        if (cmd == CMD_OPEN_MENU) lookup = CMD_OPEN;
+        else if (cmd == CMD_SPLIT_MENU) lookup = CMD_SPLIT;
+        for (const auto& def : ShortcutCommands()) {
+            if (def.cmd != lookup) continue;
+            std::wstring text;
+            auto keys = EffectiveShortcuts(settings_, def);
+            for (size_t i = 0; i < keys.size() && i < 2; i++) {
+                if (!keys[i].Valid()) continue;
+                if (!text.empty()) text += L" / ";
+                text += ShortcutToString(keys[i]);
+            }
+            return text;
+        }
+        return L"";
+    }
+
+    std::wstring CommandTooltipLabel(int cmd) const {
+        switch (cmd) {
+        case CMD_OPEN_MENU: return TranslateUi(L"打开");
+        case CMD_EDIT_PREVIEW: return TranslateUi(L"切换预览");
+        case CMD_SPLIT_MENU: return TranslateUi(L"分屏");
+        case CMD_SPEECH_PAUSE: return TranslateUi(L"暂停或继续朗读");
+        case CMD_SPEECH_STOP: return TranslateUi(L"停止朗读");
+        case CMD_VIEW_MENU: return TranslateUi(L"视图预设");
+        case CMD_TWO_PAGE: return TranslateUi(L"双页视图");
+        case CMD_TOGGLE_ANNOTATIONS: return TranslateUi(L"显示或隐藏批注");
+        case CMD_INK: return TranslateUi(L"画笔模式");
+        case CMD_SAVE_NOTES: return TranslateUi(L"保存");
+        case CMD_JSON_COLLAPSE: return TranslateUi(L"折叠全部");
+        case CMD_JSON_EXPAND: return TranslateUi(L"展开全部");
+        default: break;
+        }
+        for (const auto& def : ShortcutCommands()) {
+            if (def.cmd == cmd) return TranslateUi(def.label);
+        }
+        return L"";
+    }
+
+    std::wstring ToolbarTooltipText(const HeaderBtn& b) const {
+        std::wstring label = CommandTooltipLabel(b.cmd);
+        std::wstring tip = label.empty() ? b.text : label;
+        if (b.enabled) {
+            std::wstring shortcut = ShortcutTextForCommand(b.cmd);
+            if (!shortcut.empty()) tip += L"  (" + shortcut + L")";
+        } else {
+            tip += L"  ·  " + (b.disabledReason.empty() ? TranslateUi(L"当前不可用")
+                                                        : TranslateUi(b.disabledReason));
+        }
+        return tip;
+    }
+
+    void UpdateTooltipArea(const DRect& rect, const std::wstring& text) {
+        if (!tooltip_) return;
+        if (text.empty()) {
+            tooltipText_.clear();
+            SendMessageW(tooltip_, TTM_POP, 0, 0);
+            return;
+        }
+        float scale = GetDpiForWindow(hwnd_) / 96.0f;
+        if (scale <= 0.01f) scale = 1.0f;
+        tooltipText_ = text;
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = hwnd_;
+        ti.uId = 1;
+        ti.rect.left = (LONG)std::lround(rect.x * scale);
+        ti.rect.top = (LONG)std::lround(rect.y * scale);
+        ti.rect.right = (LONG)std::lround((rect.x + rect.w) * scale);
+        ti.rect.bottom = (LONG)std::lround((rect.y + rect.h) * scale);
+        ti.lpszText = &tooltipText_[0];
+        SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
+        SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
+    }
+
+    void UpdateTabTooltip(int index, bool close = false) {
         if (!tooltip_) return;
         if (index < 0) {
-            SendMessageW(tooltip_, TTM_POP, 0, 0);
+            UpdateTooltipArea(DRect{}, L"");
             return;
         }
         const TabHit* hit = nullptr;
@@ -5309,25 +5571,34 @@ private:
             if (h.index == index) { hit = &h; break; }
         }
         if (!hit) {
-            SendMessageW(tooltip_, TTM_POP, 0, 0);
+            UpdateTooltipArea(DRect{}, L"");
             return;
         }
         std::wstring text;
-        if (hit->home) text = L"主页";
-        else if (index >= 0 && index < (int)tabs_.size()) text = tabs_[(size_t)index].path;
-        TOOLINFOW ti{};
-        ti.cbSize = sizeof(ti);
-        ti.uFlags = TTF_SUBCLASS;
-        ti.hwnd = hwnd_;
-        ti.uId = 1;
-        ti.rect.left = (LONG)hit->rect.x;
-        ti.rect.top = (LONG)hit->rect.y;
-        ti.rect.right = (LONG)(hit->rect.x + hit->rect.w);
-        ti.rect.bottom = (LONG)(hit->rect.y + hit->rect.h);
-        ti.lpszText = text.empty() ? const_cast<wchar_t*>(L"") : &text[0];
-        SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
-        SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
-        if (text.empty()) SendMessageW(tooltip_, TTM_POP, 0, 0);
+        if (close && !hit->home) {
+            text = TranslateUi(L"关闭标签页");
+        } else if (hit->home) {
+            text = TranslateUi(L"主页");
+        } else if (index >= 0 && index < (int)tabs_.size()) {
+            text = tabs_[(size_t)index].path;
+            if (TabIsDirty(index)) text += L"  ·  " + TranslateUi(L"未保存");
+        }
+        UpdateTooltipArea(hit->closeRect.w > 0 && close ? hit->closeRect : hit->rect, text);
+    }
+
+    void UpdateToolbarTooltip(int cmd) {
+        if (!tooltip_) return;
+        if (cmd <= 0) {
+            UpdateTooltipArea(DRect{}, L"");
+            return;
+        }
+        for (const auto& b : buttons_) {
+            if (b.cmd == cmd) {
+                UpdateTooltipArea(b.rect, ToolbarTooltipText(b));
+                return;
+            }
+        }
+        UpdateTooltipArea(DRect{}, L"");
     }
 
     void DrawTabs(Canvas& c, float viewW) {
@@ -5343,6 +5614,7 @@ private:
             int index = -1;
             bool home = false;
             bool active = false;
+            bool dirty = false;
             std::wstring title;
             float width = 0;
         };
@@ -5353,6 +5625,7 @@ private:
             d.index = index;
             d.home = home;
             d.active = active;
+            d.dirty = !home && TabIsDirty(index);
             d.title = std::move(title);
             d.width = home ? 88.0f
                            : Clampf(c.MeasureText(d.title, 12.5f, false, false, 400, false) + 58.0f,
@@ -5384,19 +5657,24 @@ private:
                     c.FillRound(r.x, r.y, r.w, r.h, 8, bg);
                 }
                 float leftPad = d.home ? 34.0f : 14.0f;
-                float rightReserve = d.home ? 12.0f : 36.0f;
+                float rightReserve = d.home ? 12.0f : 40.0f;
                 if (d.home) {
                     c.DrawIcon(L"\uE80F", r.x + 11, r.y, 18, r.h, 13,
                                d.active ? p.fg : p.muted);
                 }
-                float textW = std::max(20.0f, r.w - leftPad - rightReserve);
+                float dotReserve = d.dirty ? 10.0f : 0.0f;
+                float textW = std::max(20.0f, r.w - leftPad - rightReserve - dotReserve);
                 c.DrawText(FitText(c, d.title, 12.5f, d.active, textW), r.x + leftPad, r.y, textW,
                            r.h, 12.5f, d.active ? p.fg : p.muted, d.active, false,
                            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                            false);
+                if (d.dirty) {
+                    Color dotColor = d.active ? p.accent : p.muted;
+                    c.FillCircle(r.x + r.w - 43.0f, r.y + r.h * 0.5f, 3.2f, dotColor);
+                }
                 DRect closeR{};
                 if (!d.home) {
-                    closeR = { r.x + r.w - 31, r.y + (r.h - 26) / 2, 26, 26 };
+                    closeR = { r.x + r.w - 34, r.y + (r.h - 30) / 2, 30, 30 };
                     float ch = HoverLevel(TabCloseKey(d.index));
                     if (ch > 0.01f) {
                         Color cb = p.chromeHover;
@@ -5710,9 +5988,11 @@ private:
     std::wstring sessionPath_;
     bool restoringSession_ = false;
     std::map<std::wstring, SessionViewState> pendingTabViews_;
+    std::map<std::wstring, double> pendingReadingPositions_;
     bool hasPendingSplitView_ = false;
     std::wstring pendingSplitKey_;
     SessionViewState pendingSplitView_;
+    double pendingSplitScroll_ = -1.0;
     bool split_ = false;
     bool splitPinned_ = false;
     std::unique_ptr<DocView> splitView_;
@@ -5740,6 +6020,8 @@ private:
     bool toolbarFocusActive_ = false;
     int toolbarFocusCmd_ = 0;
     int hoverCmd_ = 0;
+    int hoverTipCmd_ = 0;
+    std::wstring tooltipText_;
     int hoverTab_ = -2;
     bool hoverTabClose_ = false;
     float tabScroll_ = 0;

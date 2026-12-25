@@ -279,6 +279,7 @@ void DocView::OpenFindBar() {
     SetFocus(findEdit_);
     SendMessageW(findEdit_, EM_SETSEL, 0, -1);
     if (!findQuery_.empty()) RunFindSearch(true);
+    if (events_.statusChanged) events_.statusChanged();
 }
 
 void DocView::CloseFindBar() {
@@ -289,6 +290,7 @@ void DocView::CloseFindBar() {
     if (findEdit_) ShowWindow(findEdit_, SW_HIDE);
     if (hwnd_) SetFocus(hwnd_);
     InvalidateAll();
+    if (events_.statusChanged) events_.statusChanged();
 }
 
 void DocView::EnsureFindIndex() {
@@ -380,15 +382,15 @@ void DocView::UpdateFindRects(float viewW) {
     if (viewW < 284.0f) w = std::max(180.0f, viewW - 12.0f);
     float x = std::max(6.0f, viewW - w - 12.0f);
     float y = 14.0f;
-    float h = 42.0f;
+    float h = 44.0f;
     findBarRect_ = { x, y, w, h };
-    const float btn = 28.0f;
-    findCloseRect_ = { x + w - 34.0f, y + 7.0f, btn, btn };
-    findNextRect_ = { findCloseRect_.x - 30.0f, y + 7.0f, btn, btn };
-    findPrevRect_ = { findNextRect_.x - 30.0f, y + 7.0f, btn, btn };
+    const float btn = 30.0f;
+    findCloseRect_ = { x + w - 38.0f, y + 7.0f, btn, btn };
+    findNextRect_ = { findCloseRect_.x - 32.0f, y + 7.0f, btn, btn };
+    findPrevRect_ = { findNextRect_.x - 32.0f, y + 7.0f, btn, btn };
     float editX = x + 36.0f;
     float editW = std::max(36.0f, findPrevRect_.x - 64.0f - editX);
-    findEditRect_ = { editX, y + 7.0f, editW, 28.0f };
+    findEditRect_ = { editX, y + 7.0f, editW, 30.0f };
     if (findEdit_ && findVisible_ && hwnd_) {
         float scale = GetDpiForWindow(hwnd_) / 96.0f;
         if (scale <= 0.01f) scale = 1.0f;
@@ -506,7 +508,7 @@ void DocView::PaintFindBar(Canvas& c) {
     bool hasMatches = !findMatches_.empty();
     Color arrowColor = hasMatches ? p.fg : p.muted;
     if (!hasMatches) arrowColor.a = 0.32f;
-    c.DrawIcon(L"\uE70E", findPrevRect_.x + 6.0f, findPrevRect_.y, 16.0f, findPrevRect_.h, 10.0f, arrowColor);
-    c.DrawIcon(L"\uE70D", findNextRect_.x + 6.0f, findNextRect_.y, 16.0f, findNextRect_.h, 10.0f, arrowColor);
-    c.DrawIcon(L"\uE711", findCloseRect_.x + 6.0f, findCloseRect_.y, 16.0f, findCloseRect_.h, 10.0f, p.muted);
+    c.DrawIcon(L"\uE70E", findPrevRect_.x + 7.0f, findPrevRect_.y, 16.0f, findPrevRect_.h, 10.0f, arrowColor);
+    c.DrawIcon(L"\uE70D", findNextRect_.x + 7.0f, findNextRect_.y, 16.0f, findNextRect_.h, 10.0f, arrowColor);
+    c.DrawIcon(L"\uE711", findCloseRect_.x + 7.0f, findCloseRect_.y, 16.0f, findCloseRect_.h, 10.0f, p.muted);
 }
