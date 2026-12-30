@@ -18,6 +18,8 @@
 #include "ui/drawer.h"
 #include "ui/editor_pane.h"
 #include "ui/flyout.h"
+#include "ui/commands.h"
+#include "ui/command_palette.h"
 #include "ui/tutorial_overlay.h"
 #include "ui/tutorial_catalog.h"
 #include "ui/ui_anim.h"
@@ -41,104 +43,6 @@
 
 namespace {
 
-enum : int {
-    CMD_OPEN = 1001,
-    CMD_OPEN_MENU,
-    CMD_REFRESH_WORKSPACE,
-    CMD_LOCATE,
-    CMD_RELOAD,
-    CMD_PREVIEW,
-    CMD_SOURCE,
-    CMD_TOC,
-    CMD_TOGGLE_ANNOTATIONS,
-    CMD_THEME,
-    CMD_SETTINGS,
-    CMD_ZOOM_IN,
-    CMD_ZOOM_OUT,
-    CMD_ZOOM_RESET,
-    CMD_JSON_EXPAND,
-    CMD_JSON_COLLAPSE,
-    CMD_CLOSE_TAB,
-    CMD_INK,
-    CMD_UNDO_INK,
-    CMD_ENCODING,
-    CMD_REDO_INK,
-    CMD_COPY,
-    CMD_SCROLL_UP,
-    CMD_SCROLL_DOWN,
-    CMD_SCROLL_LEFT,
-    CMD_SCROLL_RIGHT,
-    CMD_PAGE_UP,
-    CMD_PAGE_DOWN,
-    CMD_SCROLL_HOME,
-    CMD_SCROLL_END,
-    CMD_SAVE_NOTES,
-    CMD_EDIT,
-    CMD_EDIT_PREVIEW,
-    CMD_TUTORIAL,
-    CMD_TUTORIAL_LIST,
-    CMD_CLEAR_ANNOTATIONS,
-    CMD_PASTE_INK,
-    CMD_DELETE_INK,
-    CMD_GROUP_INK,
-    CMD_UNGROUP_INK,
-    CMD_HIGHLIGHT_PDF,
-    CMD_FIND,
-    CMD_FIND_NEXT,
-    CMD_FIND_PREV,
-    CMD_GOTO_PAGE,
-    CMD_FIT_WIDTH,
-    CMD_FIT_HEIGHT,
-    CMD_FIT_PAGE,
-    CMD_VIEW_MENU,
-    CMD_TWO_PAGE,
-    CMD_NEXT_TAB,
-    CMD_PREV_TAB,
-    CMD_FOCUS_TOOLBAR,
-    CMD_EXPORT,
-    CMD_OPEN_FOLDER,
-    CMD_PATH,
-    CMD_WORKSPACE,
-    CMD_WORKSPACE_RAIL,
-    CMD_WORKSPACE_EXPAND,
-    CMD_WORKSPACE_HIDE,
-    CMD_SPLIT,
-    CMD_SPLIT_MENU,
-    CMD_SPLIT_CURRENT,
-    CMD_SPLIT_CHOOSE,
-    CMD_READ_ALOUD,
-    CMD_SPEECH_PAUSE,
-    CMD_SPEECH_STOP,
-    CMD_PRESENT,
-    CMD_SPLIT_TAB_BASE = 1500,
-    CMD_ENC_AUTO = 1200,
-    CMD_ENC_UTF8,
-    CMD_ENC_UTF16LE,
-    CMD_ENC_UTF16BE,
-    CMD_ENC_UTF32LE,
-    CMD_ENC_UTF32BE,
-    CMD_ENC_GB18030,
-    CMD_ENC_GBK,
-    CMD_ENC_BIG5,
-    CMD_ENC_SHIFTJIS,
-    CMD_ENC_EUCKR,
-    CMD_ENC_WIN1252,
-    CMD_ENC_WIN1251,
-    CMD_ENC_WIN1250,
-    CMD_ENC_LATIN1,
-    CMD_ENC_ANSI,
-    CMD_ENC_REDETECT,
-    CMD_ENC_REPAIR,
-    CMD_LANG_AUTO = 1300,
-    CMD_LANG_ZH_CN,
-    CMD_LANG_ZH_TW,
-    CMD_LANG_JA,
-    CMD_LANG_KO,
-    CMD_LANG_WESTERN,
-    CMD_APP_OPEN_SETTINGS = 1100,
-    CMD_FULLSCREEN_INK
-};
-
 constexpr int kTabStripH = 38;   // Edge-like top tab strip
 constexpr int kToolbarH = 48;    // Reader toolbar below the tab strip
 constexpr int kChromeH = kTabStripH + kToolbarH;
@@ -154,250 +58,6 @@ bool IsTextInputFocus(HWND hwnd) {
     if (!GetClassNameW(hwnd, cls, 64)) return false;
     return _wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"RichEdit20W") == 0 ||
            _wcsicmp(cls, L"RichEdit50W") == 0;
-}
-
-enum class CommandTarget {
-    Global,       // Application-wide setting or action
-    FocusedView,  // The document view that currently owns keyboard focus
-    PrimaryTab,   // The document tab in the left/primary tab strip
-    Workspace     // Folder workspace state
-};
-
-enum class CommandGate {
-    Always,
-    FocusedDoc,
-    FocusedPath,
-    PrimaryDoc,
-    PrimaryTab,
-    SourceCapable,
-    EditCapable,
-    EditPreview,
-    SplitMenu,
-    SpeechPlaying,
-    ReadAloud,
-    Paged,
-    SearchablePaged,
-    JsonDoc,
-    CanAnnotate,
-    AnnotationsDoc,
-    OutlineCapable,
-    Saveable,
-    ExportDoc,
-    WorkspaceOpen,
-    WorkspaceAndPath
-};
-
-struct CommandDef {
-    int cmd = 0;
-    const wchar_t* id = L"";
-    const wchar_t* label = L"";
-    CommandTarget target = CommandTarget::Global;
-    CommandGate gate = CommandGate::Always;
-    bool navigation = false;
-    bool shortcutEditable = false;
-    std::vector<ShortcutKey> defaults;
-};
-
-CommandDef MakeCommand(int cmd, const wchar_t* id, const wchar_t* label,
-                       CommandTarget target, CommandGate gate,
-                       bool navigation, bool shortcutEditable,
-                       std::vector<ShortcutKey> defaults = {}) {
-    CommandDef def;
-    def.cmd = cmd;
-    def.id = id;
-    def.label = label;
-    def.target = target;
-    def.gate = gate;
-    def.navigation = navigation;
-    def.shortcutEditable = shortcutEditable;
-    def.defaults = std::move(defaults);
-    return def;
-}
-
-// Single source of truth for command identity, display label, default shortcut,
-// target view and availability. Toolbar, menus, shortcut editor and future
-// command-palette/quick-pick surfaces must read from this table instead of
-// keeping parallel command metadata.
-const std::vector<CommandDef>& CommandRegistry() {
-    static const std::vector<CommandDef> defs = {
-        MakeCommand(CMD_OPEN, L"open", L"打开文件", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl, 'O' } }),
-        MakeCommand(CMD_OPEN_FOLDER, L"openfolder", L"打开文件夹", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl | ShortcutShift, 'O' } }),
-        MakeCommand(CMD_PATH, L"path", L"输入路径", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl, 'L' } }),
-        MakeCommand(CMD_WORKSPACE, L"workspace", L"工作区", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl | ShortcutShift, 'E' } }),
-        MakeCommand(CMD_SPLIT, L"split", L"分屏", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { ShortcutCtrl, VK_OEM_5 } }),
-        MakeCommand(CMD_READ_ALOUD, L"speech", L"朗读", CommandTarget::FocusedView, CommandGate::ReadAloud,
-                    false, true, { { ShortcutCtrl | ShortcutAlt, 'R' } }),
-        MakeCommand(CMD_PRESENT, L"present", L"演示模式", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { 0, VK_F11 } }),
-        MakeCommand(CMD_RELOAD, L"reload", L"刷新", CommandTarget::FocusedView, CommandGate::FocusedPath,
-                    false, true, { { 0, VK_F5 }, { ShortcutCtrl, 'R' } }),
-        MakeCommand(CMD_CLOSE_TAB, L"closetab", L"关闭标签", CommandTarget::PrimaryTab, CommandGate::PrimaryTab,
-                    false, true, { { ShortcutCtrl, 'W' } }),
-        MakeCommand(CMD_NEXT_TAB, L"nexttab", L"下一个标签", CommandTarget::PrimaryTab, CommandGate::Always,
-                    false, true, { { ShortcutCtrl, VK_TAB }, { ShortcutCtrl, VK_NEXT } }),
-        MakeCommand(CMD_PREV_TAB, L"prevtab", L"上一个标签", CommandTarget::PrimaryTab, CommandGate::Always,
-                    false, true, { { ShortcutCtrl | ShortcutShift, VK_TAB }, { ShortcutCtrl, VK_PRIOR } }),
-        MakeCommand(CMD_UNDO_INK, L"undo", L"撤销画笔", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { ShortcutCtrl, 'Z' } }),
-        MakeCommand(CMD_REDO_INK, L"redo", L"重做画笔", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { ShortcutCtrl, 'Y' } }),
-        MakeCommand(CMD_PREVIEW, L"preview", L"预览", CommandTarget::FocusedView, CommandGate::SourceCapable,
-                    false, true, { { ShortcutCtrl, '1' } }),
-        MakeCommand(CMD_SOURCE, L"source", L"源码", CommandTarget::FocusedView, CommandGate::SourceCapable,
-                    false, true, { { ShortcutCtrl, '2' } }),
-        MakeCommand(CMD_TOC, L"outline", L"大纲", CommandTarget::FocusedView, CommandGate::OutlineCapable,
-                    false, true, { { ShortcutCtrl, 'B' } }),
-        MakeCommand(CMD_INK, L"ink", L"画笔模式", CommandTarget::FocusedView, CommandGate::CanAnnotate,
-                    false, true, { { ShortcutCtrl | ShortcutShift, 'A' } }),
-        MakeCommand(CMD_THEME, L"theme", L"切换主题", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl | ShortcutShift, 'D' } }),
-        MakeCommand(CMD_SETTINGS, L"settings", L"设置", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl, VK_OEM_COMMA } }),
-        MakeCommand(CMD_ZOOM_IN, L"zoomin", L"放大", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl, VK_OEM_PLUS } }),
-        MakeCommand(CMD_ZOOM_OUT, L"zoomout", L"缩小", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl, VK_OEM_MINUS } }),
-        MakeCommand(CMD_ZOOM_RESET, L"zoomreset", L"重置缩放", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { ShortcutCtrl, '0' } }),
-        MakeCommand(CMD_SAVE_NOTES, L"save", L"保存", CommandTarget::FocusedView, CommandGate::Saveable,
-                    false, true, { { ShortcutCtrl, 'S' } }),
-        MakeCommand(CMD_EDIT, L"edit", L"编辑", CommandTarget::FocusedView, CommandGate::EditCapable,
-                    false, true, { { ShortcutCtrl, 'E' } }),
-        MakeCommand(CMD_PASTE_INK, L"inkpaste", L"粘贴笔迹", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { ShortcutCtrl, 'V' } }),
-        MakeCommand(CMD_GROUP_INK, L"inkgroup", L"组合笔迹", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { ShortcutCtrl, 'G' } }),
-        MakeCommand(CMD_UNGROUP_INK, L"inkungroup", L"取消组合", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { ShortcutCtrl | ShortcutShift, 'G' } }),
-        MakeCommand(CMD_DELETE_INK, L"inkdelete", L"删除笔迹", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { 0, VK_DELETE } }),
-        MakeCommand(CMD_HIGHLIGHT_PDF, L"highlightpdf", L"荧光笔", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    false, true, { { ShortcutCtrl | ShortcutShift, 'H' } }),
-        MakeCommand(CMD_FIND, L"find", L"查找文本", CommandTarget::FocusedView, CommandGate::SearchablePaged,
-                    false, true, { { ShortcutCtrl, 'F' } }),
-        MakeCommand(CMD_FIND_NEXT, L"findnext", L"下一个匹配", CommandTarget::FocusedView, CommandGate::SearchablePaged,
-                    false, true, { { 0, VK_F3 } }),
-        MakeCommand(CMD_FIND_PREV, L"findprev", L"上一个匹配", CommandTarget::FocusedView, CommandGate::SearchablePaged,
-                    false, true, { { ShortcutShift, VK_F3 } }),
-        MakeCommand(CMD_GOTO_PAGE, L"gotopage", L"跳转页码", CommandTarget::FocusedView, CommandGate::Paged,
-                    false, true),
-        MakeCommand(CMD_FIT_WIDTH, L"fitwidth", L"适合宽度", CommandTarget::FocusedView, CommandGate::Paged,
-                    false, true),
-        MakeCommand(CMD_FIT_HEIGHT, L"fitheight", L"适合高度", CommandTarget::FocusedView, CommandGate::Paged,
-                    false, true),
-        MakeCommand(CMD_FIT_PAGE, L"fitpage", L"适合整页", CommandTarget::FocusedView, CommandGate::Paged,
-                    false, true),
-        MakeCommand(CMD_VIEW_MENU, L"viewmenu", L"视图预设", CommandTarget::FocusedView, CommandGate::Paged,
-                    false, true),
-        MakeCommand(CMD_FOCUS_TOOLBAR, L"toolbar", L"聚焦工具栏", CommandTarget::Global, CommandGate::Always,
-                    false, true, { { 0, VK_F6 } }),
-        MakeCommand(CMD_EXPORT, L"export", L"导出图片", CommandTarget::FocusedView, CommandGate::ExportDoc,
-                    false, true, { { ShortcutCtrl | ShortcutShift, 'E' } }),
-        MakeCommand(CMD_COPY, L"copy", L"复制", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { ShortcutCtrl, 'C' } }),
-        MakeCommand(CMD_SCROLL_UP, L"scrollup", L"向上滚动", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { 0, VK_UP } }),
-        MakeCommand(CMD_SCROLL_DOWN, L"scrolldown", L"向下滚动", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { 0, VK_DOWN } }),
-        MakeCommand(CMD_SCROLL_LEFT, L"scrollleft", L"向左滚动", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { 0, VK_LEFT } }),
-        MakeCommand(CMD_SCROLL_RIGHT, L"scrollright", L"向右滚动", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { 0, VK_RIGHT } }),
-        MakeCommand(CMD_PAGE_UP, L"pageup", L"上一页", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { 0, VK_PRIOR } }),
-        MakeCommand(CMD_PAGE_DOWN, L"pagedown", L"下一页", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { 0, VK_NEXT } }),
-        MakeCommand(CMD_SCROLL_HOME, L"home", L"回到顶部", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { 0, VK_HOME } }),
-        MakeCommand(CMD_SCROLL_END, L"end", L"到底部", CommandTarget::FocusedView, CommandGate::FocusedDoc,
-                    true, true, { { 0, VK_END } }),
-
-        // Commands that are not user-rebindable keep the same metadata path.
-        MakeCommand(CMD_OPEN_MENU, L"openmenu", L"打开", CommandTarget::Global, CommandGate::Always,
-                    false, false),
-        MakeCommand(CMD_REFRESH_WORKSPACE, L"refreshworkspace", L"刷新工作区", CommandTarget::Workspace,
-                    CommandGate::WorkspaceOpen, false, false),
-        MakeCommand(CMD_LOCATE, L"locate", L"定位当前文件", CommandTarget::Workspace,
-                    CommandGate::WorkspaceAndPath, false, false),
-        MakeCommand(CMD_TOGGLE_ANNOTATIONS, L"toggleannotations", L"显示或隐藏批注", CommandTarget::Global,
-                    CommandGate::AnnotationsDoc, false, false),
-        MakeCommand(CMD_JSON_EXPAND, L"jsonexpand", L"展开全部", CommandTarget::FocusedView, CommandGate::JsonDoc,
-                    false, false),
-        MakeCommand(CMD_JSON_COLLAPSE, L"jsoncollapse", L"折叠全部", CommandTarget::FocusedView, CommandGate::JsonDoc,
-                    false, false),
-        MakeCommand(CMD_ENCODING, L"encoding", L"编码", CommandTarget::PrimaryTab, CommandGate::PrimaryDoc,
-                    false, false),
-        MakeCommand(CMD_EDIT_PREVIEW, L"editpreview", L"切换预览", CommandTarget::FocusedView,
-                    CommandGate::EditPreview, false, false),
-        MakeCommand(CMD_TUTORIAL, L"tutorial", L"教程", CommandTarget::Global, CommandGate::Always,
-                    false, false),
-        MakeCommand(CMD_TUTORIAL_LIST, L"tutoriallist", L"教程列表", CommandTarget::Global, CommandGate::Always,
-                    false, false),
-        MakeCommand(CMD_CLEAR_ANNOTATIONS, L"clearanotations", L"清空批注", CommandTarget::FocusedView,
-                    CommandGate::FocusedDoc, false, false),
-        MakeCommand(CMD_TWO_PAGE, L"twopage", L"双页视图", CommandTarget::FocusedView, CommandGate::Paged,
-                    false, false),
-        MakeCommand(CMD_WORKSPACE_RAIL, L"workspacerail", L"折叠为图标栏", CommandTarget::Workspace,
-                    CommandGate::WorkspaceOpen, false, false),
-        MakeCommand(CMD_WORKSPACE_EXPAND, L"workspaceexpand", L"展开工作区", CommandTarget::Workspace,
-                    CommandGate::WorkspaceOpen, false, false),
-        MakeCommand(CMD_WORKSPACE_HIDE, L"workspacehide", L"隐藏工作区", CommandTarget::Workspace,
-                    CommandGate::WorkspaceOpen, false, false),
-        MakeCommand(CMD_SPLIT_MENU, L"splitmenu", L"分屏", CommandTarget::FocusedView, CommandGate::SplitMenu,
-                    false, false),
-        MakeCommand(CMD_SPLIT_CURRENT, L"splitcurrent", L"并排当前文档", CommandTarget::FocusedView,
-                    CommandGate::SplitMenu, false, false),
-        MakeCommand(CMD_SPLIT_CHOOSE, L"splitchoose", L"选择右侧文档…", CommandTarget::FocusedView,
-                    CommandGate::FocusedDoc, false, false),
-        MakeCommand(CMD_SPEECH_PAUSE, L"speechpause", L"暂停或继续朗读", CommandTarget::FocusedView,
-                    CommandGate::SpeechPlaying, false, false),
-        MakeCommand(CMD_SPEECH_STOP, L"speechstop", L"停止朗读", CommandTarget::FocusedView,
-                    CommandGate::SpeechPlaying, false, false),
-        MakeCommand(CMD_APP_OPEN_SETTINGS, L"appsettings", L"打开设置", CommandTarget::Global,
-                    CommandGate::Always, false, false),
-        MakeCommand(CMD_FULLSCREEN_INK, L"fullscreenink", L"全屏笔迹", CommandTarget::Global,
-                    CommandGate::Always, false, false),
-    };
-    return defs;
-}
-
-const CommandDef* FindCommandDef(int cmd) {
-    for (const auto& def : CommandRegistry()) {
-        if (def.cmd == cmd) return &def;
-    }
-    return nullptr;
-}
-
-using ShortcutCommandDef = CommandDef;
-
-struct CommandState {
-    bool applicable = true;
-    bool enabled = true;
-    std::wstring disabledReason;
-};
-
-// The keybinding editor keeps its historical, user-rebindable command subset
-// and ordering; the data itself comes from CommandRegistry().
-const std::vector<ShortcutCommandDef>& ShortcutCommands() {
-    static const std::vector<ShortcutCommandDef> defs = [] {
-        std::vector<ShortcutCommandDef> out;
-        for (const auto& def : CommandRegistry()) {
-            if (def.shortcutEditable) out.push_back(def);
-        }
-        return out;
-    }();
-    return defs;
-}
-
-std::vector<ShortcutKey> EffectiveShortcuts(const Settings& settings, const CommandDef& def) {
-    auto it = settings.shortcuts.find(def.id);
-    if (it != settings.shortcuts.end()) return it->second;
-    return def.defaults;
 }
 
 struct HeaderBtn {
@@ -879,11 +539,18 @@ private:
             if (!text.empty()) text += L", ";
             text += ShortcutToString(key);
         }
-        return text.empty() ? L"未绑定" : text;
+        return text.empty() ? TranslateUi(L"未绑定") : text;
     }
 
     bool IsCustom(const ShortcutCommandDef& def) const {
         return settings_->shortcuts.find(def.id) != settings_->shortcuts.end();
+    }
+
+    bool MatchesFilter(const ShortcutCommandDef& def) const {
+        if (search_.empty()) return true;
+        std::wstring label = TranslateUi(def.label);
+        return ContainsI(label, search_) || ContainsI(def.id, search_) ||
+               ContainsI(BindingText(def), search_);
     }
 
     std::wstring ConflictText() const {
@@ -909,7 +576,23 @@ private:
         float w = c.widthDip(), h = c.heightDip();
         c.FillRect(0, 0, w, h, p.bg);
         hits_.clear();
-        c.DrawText(L"快捷键", 24, 16, 300, 34, 23, p.fg, true);
+        float searchW = 210.0f;
+        searchRect_ = { w - 24 - searchW, 16, searchW, 32 };
+        c.DrawText(L"快捷键", 24, 16, std::max(120.0f, w - 48 - searchW - 16), 34, 23, p.fg, true);
+        c.FillRound(searchRect_.x, searchRect_.y, searchRect_.w, searchRect_.h,
+                    lithemd::ui::tokens::RadiusButton, p.surface);
+        c.StrokeRound(searchRect_.x, searchRect_.y, searchRect_.w, searchRect_.h,
+                      lithemd::ui::tokens::RadiusButton, searchFocused_ ? p.accent : p.border);
+        c.DrawIcon(L"\uE721", searchRect_.x + 8, searchRect_.y, 18, searchRect_.h, 10.5f, p.muted);
+        if (searchFocused_ && searchSelectAll_ && !search_.empty()) {
+            float tw = std::min(searchRect_.w - 38, c.MeasureText(search_, 11.0f, false, false, 10000.0f, false));
+            c.FillRound(searchRect_.x + 29, searchRect_.y + 6, tw + 2, 20, 4, p.accentSoft);
+        }
+        std::wstring searchText = search_.empty() ? TranslateUi(L"搜索快捷键") : search_;
+        if (searchFocused_) searchText += L"|";
+        c.DrawText(searchText, searchRect_.x + 30, searchRect_.y, searchRect_.w - 38, searchRect_.h,
+                   11.0f, search_.empty() ? p.muted : p.fg, false, false,
+                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         c.DrawText(L"点击按键框后直接按组合键录制；Esc 取消，Backspace 清除；重复绑定会被忽略。",
                    24, 48, w - 48, 20, 11.5f, p.muted);
         c.FillRect(24, 78, w - 48, 1, p.border);
@@ -921,10 +604,12 @@ private:
             float baseY = 94;
             c.DrawText(titles[col], xs[col], baseY, colW, 22, 13, p.fg, true);
             float rowY = baseY + 26;
+            int shown = 0;
             auto& defs = ShortcutCommands();
             for (size_t ci = 0; ci < defs.size(); ci++) {
                 auto& def = defs[ci];
                 if ((col == 1) != def.navigation) continue;
+                if (!MatchesFilter(def)) continue;
                 int index = (int)ci;
                 float keyW = 138, resetW = 22;
                 DRect label{ xs[col], rowY, colW - keyW - resetW - 16, 20 };
@@ -933,18 +618,24 @@ private:
                 hits_.push_back({ index, key, reset });
                 bool custom = IsCustom(def);
                 Color lc = custom ? p.accent : p.fg;
-                c.DrawText(def.label, label.x, label.y, label.w, 20, 11.0f, lc, false, false,
+                c.DrawText(TranslateUi(def.label), label.x, label.y, label.w, 20, 11.0f, lc, false, false,
                            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
                 c.FillRound(key.x, key.y, key.w, key.h, 5, p.surface);
                 c.StrokeRound(key.x, key.y, key.w, key.h, 5,
                               recording_ == index ? p.accent : p.border);
-                std::wstring text = recording_ == index ? L"按组合键…" : BindingText(def);
+                std::wstring text = recording_ == index ? TranslateUi(L"按组合键…") : BindingText(def);
                 c.DrawText(FitText(c, text, 10.0f, false, key.w - 12), key.x + 6, key.y, key.w - 12,
                            20, 10.0f, recording_ == index ? p.accent : p.muted, false, false,
                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
                 c.DrawText(L"↺", reset.x, reset.y, reset.w, 20, 12, p.muted, false, false,
                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
                 rowY += 22;
+                shown++;
+            }
+            if (shown == 0) {
+                c.DrawText(TranslateUi(L"没有匹配"), xs[col], baseY + 26, colW, 22, 11.5f,
+                           p.muted, false, false, DWRITE_TEXT_ALIGNMENT_LEADING,
+                           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
             }
         }
 
@@ -984,11 +675,12 @@ private:
             for (auto& hit : hits_) {
                 if (hit.key.Contains(x, y) || hit.reset.Contains(x, y)) { hover = hit.index; break; }
             }
+            bool overSearch = searchRect_.Contains(x, y);
             if (hover != hover_) {
                 hover_ = hover;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
-            SetCursor(LoadCursorW(nullptr, hover >= 0 ? IDC_HAND : IDC_ARROW));
+            SetCursor(LoadCursorW(nullptr, (hover >= 0 || overSearch) ? IDC_HAND : IDC_ARROW));
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
             TrackMouseEvent(&tme);
             return 0;
@@ -1001,6 +693,16 @@ private:
             float scale = GetDpiForWindow(hwnd_) / 96.0f;
             float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale;
             if (close_.Contains(x, y)) { DestroyWindow(hwnd_); return 0; }
+            if (searchRect_.Contains(x, y)) {
+                searchFocused_ = true;
+                searchSelectAll_ = false;
+                recording_ = -1;
+                SetFocus(hwnd_);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            searchFocused_ = false;
+            searchSelectAll_ = false;
             if (resetAll_.Contains(x, y)) {
                 settings_->shortcuts.clear();
                 settings_->Save();
@@ -1013,6 +715,8 @@ private:
             for (auto& hit : hits_) {
                 if (hit.key.Contains(x, y)) {
                     recording_ = hit.index;
+                    searchFocused_ = false;
+                    searchSelectAll_ = false;
                     notice_.clear();
                     SetFocus(hwnd_);
                     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1033,8 +737,68 @@ private:
             }
             return 0;
         }
+        case WM_CHAR:
+            if (searchFocused_) {
+                wchar_t ch = (wchar_t)wp;
+                if (ch == L'\r') {
+                    searchFocused_ = false;
+                    searchSelectAll_ = false;
+                } else if (ch == 8) {
+                    if (searchSelectAll_) search_.clear();
+                    else if (!search_.empty()) search_.pop_back();
+                    searchSelectAll_ = false;
+                } else if (ch >= 32 && ch != 127) {
+                    if (searchSelectAll_) search_.clear();
+                    searchSelectAll_ = false;
+                    if (search_.size() < 80) search_.push_back(ch);
+                }
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            break;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
+            if (searchFocused_) {
+                if (wp == VK_ESCAPE) {
+                    searchFocused_ = false;
+                    searchSelectAll_ = false;
+                    search_.clear();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (wp == VK_RETURN) {
+                    searchFocused_ = false;
+                    searchSelectAll_ = false;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                    if (!search_.empty()) {
+                        searchSelectAll_ = true;
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                if (wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                    std::wstring clip = GetClipboardText(hwnd_);
+                    std::wstring clean;
+                    for (wchar_t ch : clip) {
+                        if (ch != L'\r' && ch != L'\n') clean.push_back(ch);
+                    }
+                    if (searchSelectAll_) search_.clear();
+                    searchSelectAll_ = false;
+                    if (search_.size() + clean.size() <= 80) search_ += clean;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                return 0;
+            }
+            if (recording_ < 0 && wp == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                searchFocused_ = true;
+                SetFocus(hwnd_);
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (recording_ < 0) return DefWindowProcW(hwnd_, msg, wp, lp);
             auto* def = CommandAt(recording_);
             if (!def) return 0;
@@ -1106,6 +870,10 @@ private:
     std::vector<Hit> hits_;
     DRect resetAll_;
     DRect close_;
+    DRect searchRect_;
+    std::wstring search_;
+    bool searchFocused_ = false;
+    bool searchSelectAll_ = false;
     int recording_ = -1;
     int hover_ = -1;
     std::wstring notice_;
@@ -1326,6 +1094,7 @@ private:
     bool navHoverOpen_ = false;
     std::wstring settingsSearch_;
     bool searchFocused_ = false;
+    bool settingsSearchSelectAll_ = false;
     DRect searchRect_;
     int navHover_ = 0;
     struct NavRow {
@@ -1384,6 +1153,10 @@ void SettingsWindow::DrawSearch(Canvas& c, float w) {
                   lithemd::ui::tokens::RadiusButton,
                   searchFocused_ ? p.accent : p.border);
     c.DrawIcon(L"\uE721", searchRect_.x + 8, searchRect_.y, 20, searchRect_.h, 11, p.muted);
+    if (searchFocused_ && settingsSearchSelectAll_ && !settingsSearch_.empty()) {
+        float tw = std::min(searchRect_.w - 40, c.MeasureText(settingsSearch_, 11.5f, false, false, 10000.0f, false));
+        c.FillRound(searchRect_.x + 31, searchRect_.y + 6, tw + 2, 20, 4, p.accentSoft);
+    }
     std::wstring text = settingsSearch_.empty() ? L"搜索设置" : settingsSearch_;
     if (searchFocused_) text += L"|";
     c.DrawText(text, searchRect_.x + 32, searchRect_.y, searchRect_.w - 40, searchRect_.h,
@@ -2577,10 +2350,15 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         float x = rawX - NavWidth(), y = rawY + scrollY_;
         if (searchRect_.Contains(x, y)) {
             searchFocused_ = true;
+            settingsSearchSelectAll_ = false;
             SetFocus(hwnd_);
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
-        if (searchFocused_) searchFocused_ = false;
+        if (searchFocused_) {
+            searchFocused_ = false;
+            settingsSearchSelectAll_ = false;
+        }
         if (opacityEditing_ && !OpacityValueRect().Contains(x, y))
             CommitOpacityEdit(false);
         if (aboutExpanded_ && contributorLinkRect_.Contains(x, y)) {
@@ -2683,6 +2461,7 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             wchar_t ch = (wchar_t)wp;
             if (ch == L'\r') {
                 searchFocused_ = false;
+                settingsSearchSelectAll_ = false;
                 RECT rc{};
                 GetClientRect(hwnd_, &rc);
                 BuildNavRows(rc.bottom / (GetDpiForWindow(hwnd_) / 96.0f));
@@ -2693,8 +2472,12 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
             } else if (ch == 8) {
-                if (!settingsSearch_.empty()) settingsSearch_.pop_back();
+                if (settingsSearchSelectAll_) settingsSearch_.clear();
+                else if (!settingsSearch_.empty()) settingsSearch_.pop_back();
+                settingsSearchSelectAll_ = false;
             } else if (ch >= 32) {
+                if (settingsSearchSelectAll_) settingsSearch_.clear();
+                settingsSearchSelectAll_ = false;
                 settingsSearch_.push_back(ch);
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2728,7 +2511,27 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
         if (searchFocused_ && wp == VK_ESCAPE) {
             searchFocused_ = false;
+            settingsSearchSelectAll_ = false;
             settingsSearch_.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        if (searchFocused_ && wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (!settingsSearch_.empty()) {
+                settingsSearchSelectAll_ = true;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (searchFocused_ && wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            std::wstring clip = GetClipboardText(hwnd_);
+            std::wstring clean;
+            for (wchar_t ch : clip) {
+                if (ch != L'\r' && ch != L'\n') clean.push_back(ch);
+            }
+            if (settingsSearchSelectAll_) settingsSearch_.clear();
+            settingsSearchSelectAll_ = false;
+            settingsSearch_ += clean;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -2887,6 +2690,12 @@ public:
 
     int Run() {
         RebuildShortcuts();
+        std::vector<std::wstring> registryIssues = ValidateCommandRegistry();
+        if (!registryIssues.empty()) {
+            std::wstring message = TranslateUi(L"命令注册表自检失败：") + registryIssues.front();
+            OutputDebugStringW((L"[LitheMD] " + message + L"\n").c_str());
+            ShowToast(message);
+        }
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             if (presentation_ && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
@@ -3204,6 +3013,19 @@ private:
         case WM_RBUTTONUP: {
             float scale = GetDpiForWindow(hwnd_) / 96.0f;
             float x = GET_X_LPARAM(lp) / scale, y = GET_Y_LPARAM(lp) / scale;
+            if (y >= 0 && y < (float)kTabStripH) {
+                for (auto& h : tabHits_) {
+                    if (h.home || !h.rect.Contains(x, y)) continue;
+                    if (h.split) {
+                        if (splitView_) splitView_->FocusView();
+                    } else {
+                        SwitchTab(h.index);
+                    }
+                    ShowTabContextMenu();
+                    return 0;
+                }
+                return 0;
+            }
             for (auto& b : buttons_) {
                 if (b.cmd == CMD_INK && b.enabled && b.rect.Contains(x, y)) {
                     ShowFullscreenInkMenu();
@@ -3327,112 +3149,34 @@ private:
         return ActiveTitle();
     }
     CommandState QueryCommandState(int cmd) const {
-        CommandState st;
         const CommandDef* def = FindCommandDef(cmd);
-        CommandGate gate = def ? def->gate : CommandGate::Always;
+        if (!def) return CommandState{};
         DocView* view = CommandTargetView(cmd);
         Document* doc = view ? view->Doc() : nullptr;
-        auto setDisabled = [&](const wchar_t* reason) {
-            st.enabled = false;
-            st.disabledReason = reason;
-        };
-        switch (gate) {
-        case CommandGate::Always:
-            break;
-        case CommandGate::FocusedDoc:
-            st.applicable = view && doc;
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"打开文档后可用");
-            break;
-        case CommandGate::FocusedPath:
-            st.applicable = !FocusedPath().empty();
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"没有可刷新的文档");
-            break;
-        case CommandGate::PrimaryDoc:
-        case CommandGate::PrimaryTab:
-            st.applicable = active_ >= 0 && active_ < (int)tabs_.size();
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"没有活动标签");
-            break;
-        case CommandGate::SourceCapable:
-            st.applicable = view && doc && view->CanSource() &&
+        CommandContext ctx;
+        ctx.hasPrimaryTab = active_ >= 0 && active_ < (int)tabs_.size();
+        ctx.hasFocusedDoc = view && doc;
+        ctx.hasFocusedPath = !FocusedPath().empty();
+        ctx.sourceCapable = view && doc && view->CanSource() &&
                             doc->kind != DocKind::Text && !view->IsEditing();
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"当前文档不支持源码切换");
-            break;
-        case CommandGate::EditCapable:
-            st.applicable = view && (view->CanEdit() || view->IsEditing());
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"当前文档不支持编辑");
-            break;
-        case CommandGate::EditPreview:
-            st.applicable = view && view->IsEditing() && doc && doc->kind == DocKind::Markdown;
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"仅 Markdown 编辑时支持预览切换");
-            break;
-        case CommandGate::SplitMenu:
-            st.applicable = active_ >= 0 && view && doc;
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"打开文档后可用");
-            break;
-        case CommandGate::SpeechPlaying:
-            st.applicable = speech_.Speaking();
-            st.enabled = st.applicable;
-            break;
-        case CommandGate::ReadAloud:
-            st.applicable = view && doc && view->CanReadText() && !view->IsEditing() &&
-                            !speech_.Speaking();
-            st.enabled = st.applicable;
-            break;
-        case CommandGate::Paged:
-            st.applicable = view && doc && view->SupportsPagedReading() && !view->IsEditing();
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"当前文档不支持分页视图");
-            break;
-        case CommandGate::SearchablePaged:
-            st.applicable = view && doc && view->SupportsPagedReading() && !view->IsEditing();
-            st.enabled = st.applicable && view->CanSearchText();
-            if (!st.enabled) setDisabled(st.applicable ? L"当前文档不支持文本查找"
-                                                        : L"当前文档不支持分页视图");
-            break;
-        case CommandGate::JsonDoc:
-            st.applicable = view && doc && doc->kind == DocKind::Json && !view->IsSource();
-            st.enabled = st.applicable;
-            if (!st.enabled) setDisabled(L"当前文档不是 JSON 视图");
-            break;
-        case CommandGate::CanAnnotate:
-            st.enabled = active_ < 0 || (view && (view->CanAnnotate() || !doc));
-            if (!st.enabled) setDisabled(L"打开文档后可进入画笔模式");
-            break;
-        case CommandGate::AnnotationsDoc:
-            st.enabled = active_ >= 0 && view && doc;
-            if (!st.enabled) setDisabled(L"打开文档后可显示批注");
-            break;
-        case CommandGate::OutlineCapable:
-            st.enabled = active_ >= 0 && view && view->CanOutline();
-            if (!st.enabled) setDisabled(L"当前文档没有大纲");
-            break;
-        case CommandGate::Saveable:
-            st.enabled = view && ((view->IsEditing() && view->EditDirty()) ||
-                                  (view->CanSaveNotes() && view->HasUnsavedNotes()));
-            if (!st.enabled) setDisabled(L"没有需要保存的更改");
-            break;
-        case CommandGate::ExportDoc:
-            st.enabled = active_ >= 0 && view && doc;
-            if (!st.enabled) setDisabled(L"打开文档后可导出");
-            break;
-        case CommandGate::WorkspaceOpen:
-            st.enabled = workspace_.HasRoot();
-            if (!st.enabled) setDisabled(L"尚未打开工作区");
-            break;
-        case CommandGate::WorkspaceAndPath:
-            st.enabled = workspace_.HasRoot() && !FocusedPath().empty();
-            if (!st.enabled) setDisabled(workspace_.HasRoot() ? L"当前没有可定位的文档"
-                                                             : L"尚未打开工作区");
-            break;
-        }
-        return st;
+        ctx.editCapable = view && (view->CanEdit() || view->IsEditing());
+        ctx.editPreview = view && view->IsEditing() && doc && doc->kind == DocKind::Markdown;
+        ctx.splitMenu = active_ >= 0 && view && doc;
+        ctx.speechPlaying = speech_.Speaking();
+        ctx.readAloud = view && doc && view->CanReadText() && !view->IsEditing() &&
+                        !speech_.Speaking();
+        ctx.paged = view && doc && view->SupportsPagedReading() && !view->IsEditing();
+        ctx.searchablePaged = ctx.paged && view->CanSearchText();
+        ctx.jsonDoc = view && doc && doc->kind == DocKind::Json && !view->IsSource();
+        ctx.canAnnotate = active_ < 0 || (view && (view->CanAnnotate() || !doc));
+        ctx.annotationsDoc = active_ >= 0 && view && doc;
+        ctx.outlineCapable = active_ >= 0 && view && view->CanOutline();
+        ctx.saveable = view && ((view->IsEditing() && view->EditDirty()) ||
+                                (view->CanSaveNotes() && view->HasUnsavedNotes()));
+        ctx.exportDoc = active_ >= 0 && view && doc;
+        ctx.workspaceOpen = workspace_.HasRoot();
+        ctx.workspaceAndPath = ctx.workspaceOpen && !FocusedPath().empty();
+        return EvaluateCommand(*def, ctx);
     }
     Tab* ActiveTab() {
         if (active_ >= 0 && active_ < (int)tabs_.size()) return &tabs_[(size_t)active_];
@@ -3771,6 +3515,7 @@ private:
         switch (id) {
         case CMD_OPEN: OpenFileDialog(); break;
         case CMD_OPEN_MENU: ShowOpenMenu(); break;
+        case CMD_COMMAND_PALETTE: ShowCommandPalette(); break;
         case CMD_OPEN_FOLDER: OpenFolderDialog(); break;
         case CMD_PATH: ShowPathDialog(); break;
         case CMD_WORKSPACE: ToggleWorkspace(); break;
@@ -4973,22 +4718,21 @@ private:
     void ShowOpenMenu() {
         UpdateUiTargets();
         std::vector<lithemd::ui::FlyoutItem> items;
-        items.push_back({ CMD_OPEN, TranslateUi(L"打开文件"), true });
-        items.push_back({ CMD_OPEN_FOLDER, TranslateUi(L"打开文件夹"), true });
+        items.push_back(CommandMenuItem(CMD_OPEN));
+        items.push_back(CommandMenuItem(CMD_OPEN_FOLDER));
         if (workspace_.HasRoot()) {
             items.push_back({ 0, L"", true });
             if (!settings_.workspaceVisible) {
-                items.push_back({ CMD_WORKSPACE_EXPAND, TranslateUi(L"显示工作区"), true });
+                items.push_back(CommandMenuItem(CMD_WORKSPACE_EXPAND));
             } else {
                 if (settings_.workspaceRail)
-                    items.push_back({ CMD_WORKSPACE_EXPAND, TranslateUi(L"展开工作区"), true });
+                    items.push_back(CommandMenuItem(CMD_WORKSPACE_EXPAND));
                 else
-                    items.push_back({ CMD_WORKSPACE_RAIL, TranslateUi(L"折叠为图标栏"), true });
-                items.push_back({ CMD_WORKSPACE_HIDE, TranslateUi(L"隐藏工作区"), true });
+                    items.push_back(CommandMenuItem(CMD_WORKSPACE_RAIL));
+                items.push_back(CommandMenuItem(CMD_WORKSPACE_HIDE));
             }
-            items.push_back({ CMD_REFRESH_WORKSPACE, TranslateUi(L"刷新工作区"), true });
-            if (!ActivePath().empty())
-                items.push_back({ CMD_LOCATE, TranslateUi(L"定位当前文件"), true });
+            items.push_back(CommandMenuItem(CMD_REFRESH_WORKSPACE));
+            items.push_back(CommandMenuItem(CMD_LOCATE));
         }
         RECT anchor{};
         {
@@ -4996,6 +4740,63 @@ private:
             GetCursorPos(&pt);
             anchor = { pt.x - 8, pt.y - 8, pt.x + 8, pt.y + 8 };
         }
+        int command = lithemd::ui::ShowFlyout(hwnd_, settings_.theme, anchor, items);
+        if (command > 0) Command(command);
+    }
+
+    std::wstring CurrentTargetLabel() const {
+        if (!SplitViewVisible()) return TranslateUi(L"当前视图");
+        return CommandView() == splitView_.get() ? TranslateUi(L"右侧分屏")
+                                                 : TranslateUi(L"左侧");
+    }
+
+    void ShowCommandPalette() {
+        UpdateUiTargets();
+        std::wstring viewTarget = CurrentTargetLabel();
+        std::vector<lithemd::ui::CommandPaletteItem> items;
+        for (const auto& def : CommandRegistry()) {
+            if (!IsPaletteCommand(def.cmd)) continue;
+            CommandState st = QueryCommandState(def.cmd);
+            lithemd::ui::CommandPaletteItem item;
+            item.cmd = def.cmd;
+            item.title = TranslateUi(def.label);
+            item.id = def.id;
+            item.shortcut = EffectiveShortcutsText(settings_, def, L" / ", 2);
+            switch (def.target) {
+            case CommandTarget::Global: item.target = TranslateUi(L"全局"); break;
+            case CommandTarget::PrimaryTab: item.target = TranslateUi(L"主标签"); break;
+            case CommandTarget::Workspace: item.target = TranslateUi(L"工作区"); break;
+            case CommandTarget::FocusedView: item.target = viewTarget; break;
+            }
+            item.applicable = st.applicable;
+            item.enabled = st.enabled;
+            if (!st.enabled && !st.disabledReason.empty())
+                item.disabledReason = TranslateUi(st.disabledReason);
+            items.push_back(std::move(item));
+        }
+        int cmd = lithemd::ui::ShowCommandPalette(hwnd_, settings_.theme, items);
+        if (cmd > 0) Command(cmd);
+    }
+
+    void ShowTabContextMenu() {
+        UpdateUiTargets();
+        bool rightFocus = SplitViewVisible() && CommandView() == splitView_.get();
+        std::vector<lithemd::ui::FlyoutItem> items;
+        items.push_back({ -1, TranslateUi(L"当前目标：") + CurrentTargetLabel(), false, L"" });
+        items.push_back({ 0, L"", true });
+        items.push_back(CommandMenuItem(CMD_CLOSE_TAB,
+            rightFocus ? TranslateUi(L"关闭分屏") : CommandTooltipLabel(CMD_CLOSE_TAB)));
+        items.push_back(CommandMenuItem(CMD_RELOAD));
+        items.push_back(CommandMenuItem(CMD_SPLIT,
+            std::wstring(split_ ? L"✓ " : L"   ") + CommandTooltipLabel(CMD_SPLIT)));
+        items.push_back({ 0, L"", true });
+        items.push_back(CommandMenuItem(CMD_READ_ALOUD));
+        items.push_back(CommandMenuItem(CMD_EXPORT));
+        items.push_back(CommandMenuItem(CMD_FIND));
+        RECT anchor{};
+        POINT pt{};
+        GetCursorPos(&pt);
+        anchor = { pt.x - 8, pt.y - 8, pt.x + 8, pt.y + 8 };
         int command = lithemd::ui::ShowFlyout(hwnd_, settings_.theme, anchor, items);
         if (command > 0) Command(command);
     }
@@ -5248,10 +5049,13 @@ private:
             anchor = { pt.x - 8, pt.y - 8, pt.x + 8, pt.y + 8 };
         }
         std::vector<lithemd::ui::FlyoutItem> items;
-        if (split_) items.push_back({ CMD_SPLIT, TranslateUi(L"关闭分屏"), true });
-        items.push_back({ CMD_SPLIT_CURRENT,
-            std::wstring(split_ && !splitPinned_ ? L"✓ " : L"   ") + TranslateUi(L"并排当前文档"), true });
-        items.push_back({ CMD_SPLIT_CHOOSE, TranslateUi(L"选择右侧文档…"), true });
+        items.push_back({ -1, TranslateUi(L"当前目标：") + CurrentTargetLabel(), false, L"" });
+        items.push_back({ 0, L"", true });
+        if (split_)
+            items.push_back(CommandMenuItem(CMD_SPLIT, L"✓ " + CommandTooltipLabel(CMD_SPLIT)));
+        items.push_back(CommandMenuItem(CMD_SPLIT_CURRENT,
+            std::wstring(split_ && !splitPinned_ ? L"✓ " : L"   ") + CommandTooltipLabel(CMD_SPLIT_CURRENT)));
+        items.push_back(CommandMenuItem(CMD_SPLIT_CHOOSE));
         bool anyTab = false;
         for (int i = 0; i < (int)tabs_.size(); i++) {
             if (i == active_) continue;
@@ -5869,18 +5673,20 @@ private:
         int lookup = cmd;
         if (cmd == CMD_OPEN_MENU) lookup = CMD_OPEN;
         else if (cmd == CMD_SPLIT_MENU) lookup = CMD_SPLIT;
-        for (const auto& def : ShortcutCommands()) {
-            if (def.cmd != lookup) continue;
-            std::wstring text;
-            auto keys = EffectiveShortcuts(settings_, def);
-            for (size_t i = 0; i < keys.size() && i < 2; i++) {
-                if (!keys[i].Valid()) continue;
-                if (!text.empty()) text += L" / ";
-                text += ShortcutToString(keys[i]);
-            }
-            return text;
-        }
+        if (const CommandDef* def = FindCommandDef(lookup))
+            return EffectiveShortcutsText(settings_, *def, L" / ", 2);
         return L"";
+    }
+
+    lithemd::ui::FlyoutItem CommandMenuItem(int cmd, const std::wstring& labelOverride = L"") const {
+        CommandState st = QueryCommandState(cmd);
+        lithemd::ui::FlyoutItem item;
+        item.id = cmd;
+        item.text = labelOverride.empty() ? CommandTooltipLabel(cmd) : labelOverride;
+        item.enabled = st.enabled;
+        if (st.enabled) item.hint = ShortcutTextForCommand(cmd);
+        else item.hint = TranslateUi(st.disabledReason);
+        return item;
     }
 
     std::wstring CommandTooltipLabel(int cmd) const {
