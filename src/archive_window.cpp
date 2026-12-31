@@ -415,10 +415,7 @@ void ArchiveWindow::ExtractSelected() {
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
-    std::wstring part = target + L".lithemd-part";
-    if (!WriteFileBytes(part, data, &error) ||
-        !MoveFileExW(part.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(part.c_str());
+    if (!WriteFileBytesAtomic(target, data, &error, true)) {
         notice_ = L"无法写入目标文件。";
     } else {
         notice_ = L"已解压：" + target;

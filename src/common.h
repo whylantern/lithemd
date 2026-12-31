@@ -39,6 +39,8 @@ std::wstring FormatFileTime(uint64_t fileTime);
 // ------------------------------------------------------------------- files
 bool ReadFileBytes(const std::wstring& path, std::vector<uint8_t>& out, std::wstring* error = nullptr);
 bool WriteFileBytes(const std::wstring& path, const std::vector<uint8_t>& data, std::wstring* error = nullptr);
+bool WriteFileBytesAtomic(const std::wstring& path, const std::vector<uint8_t>& data,
+                          std::wstring* error = nullptr, bool overwrite = true);
 bool WriteTextFile(const std::wstring& path, const std::wstring& text);
 bool FileExists(const std::wstring& path);
 bool DirExists(const std::wstring& path);
@@ -64,7 +66,8 @@ void OpenExternal(const std::wstring& pathOrUrl);
 void EnableDarkModeForApp();
 void ApplyDarkWindowTheme(HWND hwnd, bool dark);
 bool SetClipboardText(HWND owner, const std::wstring& text);
-std::wstring GetClipboardText(HWND owner);
+std::wstring GetClipboardText(HWND owner, size_t maxChars = 4096);
+std::wstring GetClipboardSingleLine(HWND owner, size_t maxChars = 4096);
 std::wstring GuidString();
 uint64_t UnixNowMs();
 
@@ -176,6 +179,7 @@ struct Settings {
     int backgroundFit = 0; // 0 cover, 1 contain, 2 stretch, 3 tile
     int backgroundAnchor = 4; // 3x3 crop anchor, 4 = center
     std::wstring configPath;
+    std::wstring loadWarning;
     DocLanguage documentLanguage = DocLanguage::Auto;
     // Only user overrides are stored. Missing commands use built-in defaults;
     // an empty array intentionally disables that command.

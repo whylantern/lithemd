@@ -6,6 +6,7 @@
 #include "i18n.h"
 #include "platform/win32/ink_fit.h"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cwctype>
 #include <map>
@@ -163,20 +164,37 @@ JNode NoteRect(const DRect& r) {
     return n;
 }
 
-bool ReadNumber(const JNode* n, float& out) {
+bool ReadDouble(const JNode* n, double& out) {
     if (!n) return false;
-    if (n->kind == JKind::Number) { out = (float)n->number; return true; }
+    if (n->kind == JKind::Number) {
+        if (!std::isfinite(n->number)) return false;
+        out = n->number;
+        return true;
+    }
     if (n->kind == JKind::String) {
         wchar_t* end = nullptr;
         double v = wcstod(n->str.c_str(), &end);
-        if (end && end != n->str.c_str()) { out = (float)v; return true; }
+        if (end && end != n->str.c_str() && *end == 0 && std::isfinite(v)) {
+            out = v;
+            return true;
+        }
     }
     return false;
 }
 
+bool ReadNumber(const JNode* n, float& out) {
+    double v = 0;
+    if (!ReadDouble(n, v)) return false;
+    float f = (float)v;
+    if (!std::isfinite(f)) return false;
+    out = f;
+    return true;
+}
+
 bool ReadInt(const JNode* n, int& out) {
-    float v = 0;
-    if (!ReadNumber(n, v)) return false;
+    double v = 0;
+    if (!ReadDouble(n, v)) return false;
+    if (v < (double)INT_MIN + 0.5 || v > (double)INT_MAX - 0.5) return false;
     out = (int)std::lround(v);
     return true;
 }
@@ -188,18 +206,22 @@ bool ReadPoint(const JNode* n, InkPoint& p) {
 
 bool ReadColor(const JNode* n, Color& c) {
     if (!n || n->kind != JKind::Array || n->items.size() < 3) return false;
-    ReadNumber(&n->items[0], c.r);
-    ReadNumber(&n->items[1], c.g);
-    ReadNumber(&n->items[2], c.b);
-    c.a = 1.0f;
-    if (n->items.size() > 3) ReadNumber(&n->items[3], c.a);
+    float r = 0, g = 0, b = 0, a = 1;
+    if (!ReadNumber(&n->items[0], r) || !ReadNumber(&n->items[1], g) ||
+        !ReadNumber(&n->items[2], b)) return false;
+    if (n->items.size() > 3) ReadNumber(&n->items[3], a);
+    c.r = std::clamp(r, 0.0f, 1.0f);
+    c.g = std::clamp(g, 0.0f, 1.0f);
+    c.b = std::clamp(b, 0.0f, 1.0f);
+    c.a = std::clamp(a, 0.0f, 1.0f);
     return true;
 }
 
 bool ReadRect(const JNode* n, DRect& r) {
     if (!n || n->kind != JKind::Array || n->items.size() < 4) return false;
-    return ReadNumber(&n->items[0], r.x) && ReadNumber(&n->items[1], r.y) &&
-           ReadNumber(&n->items[2], r.w) && ReadNumber(&n->items[3], r.h);
+    if (!ReadNumber(&n->items[0], r.x) || !ReadNumber(&n->items[1], r.y) ||
+        !ReadNumber(&n->items[2], r.w) || !ReadNumber(&n->items[3], r.h)) return false;
+    return r.w >= 0 && r.h >= 0;
 }
 
 } // namespace
@@ -309,14 +331,7 @@ bool DocView::SaveNotesDraft() {
     std::wstring path = NotesDraftPath();
     if (path.empty()) return false;
     EnsureDir(PathDir(path));
-    std::wstring tmp = path + L".tmp";
-    if (!WriteTextFile(tmp, BuildNotesJson())) return false;
-    if (!MoveFileExW(tmp.c_str(), path.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmp.c_str());
-        return false;
-    }
-    return true;
+    return WriteTextFile(path, BuildNotesJson());
 }
 
 std::wstring DocView::BuildNotesJson() {
@@ -447,16 +462,8 @@ bool DocView::SaveNotes(std::wstring* error) {
     }
     std::wstring text = BuildNotesJson();
     EnsureDir(PathDir(path));
-    std::wstring tmp = path + L".tmp";
-    if (!WriteTextFile(tmp, text)) {
+    if (!WriteTextFile(path, text)) {
         if (error) *error = L"无法写入笔记文件";
-        SaveNotesDraft();
-        return false;
-    }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmp.c_str());
-        if (error) *error = L"无法替换笔记文件（可能被占用）";
         SaveNotesDraft();
         return false;
     }
@@ -534,20 +541,43 @@ bool DocView::LoadNotes(std::wstring* error) {
         if (!loadNodeFrom(mainPath, true)) return false;
     }
 
+    constexpr size_t kMaxInkItems = 200000;
+    constexpr size_t kMaxInkPoints = 2000000;
+    constexpr size_t kMaxHighlights = 50000;
+    constexpr int kMaxInkGroup = 1000000;
+    size_t inkItems = 0;
+    size_t inkPoints = 0;
+    size_t highlightItems = 0;
+    bool notesTruncated = false;
+    auto takeInkItem = [&]() -> bool {
+        if (inkItems >= kMaxInkItems) {
+            notesTruncated = true;
+            return false;
+        }
+        inkItems++;
+        return true;
+    };
     auto parseLayerNode = [&](const JNode& node, float posX, float posY,
                               float sizeScale) -> InkLayer {
         InkLayer layer;
         if (auto* strokes = node.Get(L"strokes"); strokes && strokes->kind == JKind::Array) {
             for (auto& sn : strokes->items) {
                 if (sn.kind != JKind::Object) continue;
+                if (!takeInkItem()) break;
                 InkStroke s;
                 if (auto* points = sn.Get(L"points"); points && points->kind == JKind::Array) {
                     for (auto& pn : points->items) {
+                        if (inkPoints >= kMaxInkPoints) {
+                            notesTruncated = true;
+                            break;
+                        }
                         InkPoint p;
                         if (ReadPoint(&pn, p)) {
                             p.x *= posX;
                             p.y *= posY;
+                            if (!std::isfinite(p.x) || !std::isfinite(p.y)) continue;
                             s.points.push_back(p);
+                            inkPoints++;
                         }
                     }
                 }
@@ -557,7 +587,8 @@ bool DocView::LoadNotes(std::wstring* error) {
                 if (auto* g = sn.Get(L"group")) ReadInt(g, s.group);
                 if (auto* h = sn.Get(L"highlighter"); h && h->kind == JKind::Bool)
                     s.highlighter = h->boolean;
-                s.width *= sizeScale;
+                s.width = std::clamp(s.width * sizeScale, 0.05f, 2000.0f);
+                s.group = std::clamp(s.group, 0, kMaxInkGroup);
                 layer.groupSeq = std::max(layer.groupSeq, s.group + 1);
                 layer.strokes.push_back(std::move(s));
             }
@@ -565,6 +596,7 @@ bool DocView::LoadNotes(std::wstring* error) {
         if (auto* shapes = node.Get(L"shapes"); shapes && shapes->kind == JKind::Array) {
             for (auto& sn : shapes->items) {
                 if (sn.kind != JKind::Object) continue;
+                if (!takeInkItem()) break;
                 InkShape s;
                 if (auto* k = sn.Get(L"kind")) ReadInt(k, s.kind);
                 if (auto* a = sn.Get(L"a")) {
@@ -577,7 +609,8 @@ bool DocView::LoadNotes(std::wstring* error) {
                 if (auto* w = sn.Get(L"width")) ReadNumber(w, s.width);
                 if (auto* r = sn.Get(L"rotation")) ReadNumber(r, s.rotation);
                 if (auto* g = sn.Get(L"group")) ReadInt(g, s.group);
-                s.width *= sizeScale;
+                s.width = std::clamp(s.width * sizeScale, 0.05f, 2000.0f);
+                s.group = std::clamp(s.group, 0, kMaxInkGroup);
                 layer.groupSeq = std::max(layer.groupSeq, s.group + 1);
                 layer.shapes.push_back(std::move(s));
             }
@@ -585,6 +618,7 @@ bool DocView::LoadNotes(std::wstring* error) {
         if (auto* texts = node.Get(L"texts"); texts && texts->kind == JKind::Array) {
             for (auto& tn : texts->items) {
                 if (tn.kind != JKind::Object) continue;
+                if (!takeInkItem()) break;
                 InkText t;
                 if (auto* a = tn.Get(L"at")) {
                     if (ReadPoint(a, t.at)) { t.at.x *= posX; t.at.y *= posY; }
@@ -602,11 +636,12 @@ bool DocView::LoadNotes(std::wstring* error) {
                 if (auto* a = tn.Get(L"align")) ReadInt(a, t.align);
                 if (auto* bg = tn.Get(L"bgAlpha")) ReadNumber(bg, t.bgAlpha);
                 if (auto* br = tn.Get(L"border"); br && br->kind == JKind::Bool) t.border = br->boolean;
-                t.size *= sizeScale;
+                t.size = std::clamp(t.size * sizeScale, 1.0f, 10000.0f);
                 if (t.width > 0.001f) t.width *= sizeScale;
                 t.align = std::clamp(t.align, 0, 2);
                 t.width = std::max(0.0f, t.width);
                 t.bgAlpha = Clampf(t.bgAlpha, 0.0f, 0.6f);
+                t.group = std::clamp(t.group, 0, kMaxInkGroup);
                 if (t.text.empty()) continue;
                 layer.groupSeq = std::max(layer.groupSeq, t.group + 1);
                 layer.texts.push_back(std::move(t));
@@ -629,7 +664,7 @@ bool DocView::LoadNotes(std::wstring* error) {
         for (auto& entry : pagedInk->members) {
             wchar_t* end = nullptr;
             long page = wcstol(entry.first.c_str(), &end, 10);
-            if (!end || end == entry.first.c_str()) continue;
+            if (!end || end == entry.first.c_str() || *end != 0) continue;
             if (page < 0 || page >= paged_->PageCount()) continue;
             float refH = PageInkRefHeight((int)page);
             if (refH <= 0.001f) refH = kInkPageRefWidth;
@@ -642,8 +677,8 @@ bool DocView::LoadNotes(std::wstring* error) {
         for (auto& entry : layers->members) {
             wchar_t* end = nullptr;
             long key = wcstol(entry.first.c_str(), &end, 10);
-            if (!end || end == entry.first.c_str()) continue;
-            if (key < 0) continue;
+            if (!end || end == entry.first.c_str() || *end != 0) continue;
+            if (key < 0 || key > 1000000) continue;
             InkLayer layer = parseLayerNode(entry.second, 1.0f, 1.0f, 1.0f);
             if (paged_ && key == 4) {
                 // Legacy v1 paged ink used layout-dependent content coordinates.
@@ -659,16 +694,23 @@ bool DocView::LoadNotes(std::wstring* error) {
         for (auto& entry : highlights->members) {
             wchar_t* end = nullptr;
             long page = wcstol(entry.first.c_str(), &end, 10);
-            if (!end || end == entry.first.c_str() || entry.second.kind != JKind::Array) continue;
+            if (!end || end == entry.first.c_str() || *end != 0 ||
+                entry.second.kind != JKind::Array || !paged_ ||
+                page < 0 || page >= paged_->PageCount()) continue;
             std::vector<PageHighlight> list;
             for (auto& hn : entry.second.items) {
                 if (hn.kind != JKind::Object) continue;
+                if (highlightItems >= kMaxHighlights) {
+                    notesTruncated = true;
+                    break;
+                }
+                highlightItems++;
                 PageHighlight h;
                 if (auto* color = hn.Get(L"color")) ReadColor(color, h.color);
                 if (auto* id = hn.Get(L"id")) ReadInt(id, h.id);
                 if (auto* q = hn.Get(L"quote"); q && q->kind == JKind::String) h.quote = q->str;
                 if (auto* note = hn.Get(L"note"); note && note->kind == JKind::String) h.note = note->str;
-                if (h.id <= 0) h.id = nextHighlightId_++;
+                if (h.id <= 0 || h.id > 100000000) h.id = nextHighlightId_++;
                 nextHighlightId_ = std::max(nextHighlightId_, h.id + 1);
                 if (auto* rects = hn.Get(L"rects"); rects && rects->kind == JKind::Array) {
                     for (auto& rn : rects->items) {
@@ -685,6 +727,11 @@ bool DocView::LoadNotes(std::wstring* error) {
         textHighlights_.clear();
         for (auto& hn : textHl->items) {
             if (hn.kind != JKind::Object) continue;
+            if (highlightItems >= kMaxHighlights) {
+                notesTruncated = true;
+                break;
+            }
+            highlightItems++;
             TextHighlight h;
             if (auto* b = hn.Get(L"block")) ReadInt(b, h.block);
             if (auto* s = hn.Get(L"start")) ReadInt(s, h.start);
@@ -693,10 +740,14 @@ bool DocView::LoadNotes(std::wstring* error) {
             if (auto* id = hn.Get(L"id")) ReadInt(id, h.id);
             if (auto* q = hn.Get(L"quote"); q && q->kind == JKind::String) h.quote = q->str;
             if (auto* note = hn.Get(L"note"); note && note->kind == JKind::String) h.note = note->str;
-            if (h.id <= 0) h.id = nextHighlightId_++;
+            if (h.id <= 0 || h.id > 100000000) h.id = nextHighlightId_++;
             nextHighlightId_ = std::max(nextHighlightId_, h.id + 1);
             if (h.block >= 0 && h.start >= 0 && h.length > 0) textHighlights_.push_back(h);
         }
+    }
+    if (notesTruncated) {
+        notesError_ = L"笔记内容过多，已跳过超出部分";
+        if (error) *error = notesError_;
     }
     notesDirty_ = fromDraft;
     notesDraftRestored_ = fromDraft;

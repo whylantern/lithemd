@@ -8,6 +8,8 @@
 #endif
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 
 namespace lithemd::platform {
 namespace {
@@ -68,19 +70,31 @@ bool IsFileWritable(const std::wstring& path) {
 }
 
 bool SaveFileAtomic(const std::wstring& path, const std::vector<uint8_t>& bytes,
-                    std::wstring* error) {
+                    std::wstring* error, bool overwrite) {
     if (error) error->clear();
     if (path.empty()) {
         if (error) *error = L"empty path";
         return false;
     }
 
-    std::wstring temp = path + L".lithemd.tmp";
-    DeleteFileW(temp.c_str());
-    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    static std::atomic<unsigned> tempSequence{0};
+    std::wstring temp;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    DWORD createError = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        unsigned sequence = ++tempSequence;
+        wchar_t suffix[48];
+        swprintf(suffix, 48, L".lmd%lx-%x", static_cast<unsigned long>(GetCurrentProcessId()),
+                 sequence);
+        temp = path + suffix;
+        file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) break;
+        createError = GetLastError();
+        if (createError != ERROR_FILE_EXISTS && createError != ERROR_ALREADY_EXISTS) break;
+    }
     if (file == INVALID_HANDLE_VALUE) {
-        if (error) *error = LastErrorText(GetLastError());
+        if (error) *error = LastErrorText(createError);
         return false;
     }
 
@@ -94,6 +108,13 @@ bool SaveFileAtomic(const std::wstring& path, const std::vector<uint8_t>& bytes,
         return false;
     }
 
+    if (!overwrite) {
+        if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+        DWORD moveError = GetLastError();
+        DeleteFileW(temp.c_str());
+        if (error) *error = LastErrorText(moveError);
+        return false;
+    }
     if (ReplaceFileW(path.c_str(), temp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS,
                      nullptr, nullptr)) {
         return true;

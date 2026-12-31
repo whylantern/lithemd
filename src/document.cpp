@@ -6,6 +6,7 @@
 #include "render.h"
 #include <chrono>
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include <exception>
 #include <map>
@@ -81,7 +82,8 @@ std::wstring GetStr(const JNode* n, const std::wstring& key) {
 }
 long long GetLong(const JNode* n, const std::wstring& key) {
     const JNode* v = GetNode(n, key);
-    if (!v || v->kind != JKind::Number) return 0;
+    if (!v || v->kind != JKind::Number || !std::isfinite(v->number)) return 0;
+    if (v->number <= -9007199254740992.0 || v->number >= 9007199254740992.0) return 0;
     return (long long)v->number;
 }
 
@@ -230,7 +232,9 @@ void ParseNotebook(Document& doc, const std::wstring& text, const JNode& root, s
             b.lang = langLower;
             int exec = -1;
             const JNode* ec = cn.Get(L"execution_count");
-            if (ec && ec->kind == JKind::Number) exec = (int)ec->number;
+            if (ec && ec->kind == JKind::Number && std::isfinite(ec->number) &&
+                ec->number >= 0 && ec->number <= 1000000)
+                exec = (int)ec->number;
             b.badge = exec >= 0 ? L"In [" + std::to_wstring(exec) + L"] · " + langLower : L"In [ ] · " + langLower;
             b.inlines = HighlightCode(source, langLower);
             doc.blocks.push_back(std::move(b));

@@ -17,7 +17,11 @@ std::wstring KeyFor(const std::wstring& path) {
 ReadingPositions ReadingPositions::Load(const std::wstring& filePath) {
     ReadingPositions result;
     std::vector<uint8_t> bytes;
-    if (!FileExists(filePath) || !ReadFileBytes(filePath, bytes)) return result;
+    if (!FileExists(filePath)) return result;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)) return result;
+    uint64_t fileSize = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    if (fileSize > 4ull * 1024 * 1024 || !ReadFileBytes(filePath, bytes)) return result;
     std::wstring encoding;
     std::wstring text = DecodeBytes(bytes, encoding);
     JNode root;
@@ -32,13 +36,14 @@ ReadingPositions ReadingPositions::Load(const std::wstring& filePath) {
         if (member.second.kind == JKind::Object) {
             const JNode* f = member.second.Get(L"fraction");
             const JNode* t = member.second.Get(L"updated");
-            if (f && f->kind == JKind::Number) fraction = f->number;
-            if (t && t->kind == JKind::Number && t->number > 0)
-                updated = (uint64_t)t->number;
-        } else if (member.second.kind == JKind::Number) {
+            if (f && f->kind == JKind::Number && std::isfinite(f->number)) fraction = f->number;
+            if (t && t->kind == JKind::Number && std::isfinite(t->number) && t->number > 0)
+                updated = t->number >= 18446744073709551615.0 ? UINT64_MAX
+                                                              : (uint64_t)t->number;
+        } else if (member.second.kind == JKind::Number && std::isfinite(member.second.number)) {
             fraction = member.second.number;
         }
-        if (fraction < 0 || fraction > 1) continue;
+        if (!std::isfinite(fraction) || fraction < 0 || fraction > 1) continue;
         result.entries_[key] = Entry{ fraction, updated };
         if (result.entries_.size() >= 2000) break;
     }

@@ -780,15 +780,15 @@ private:
                     return 0;
                 }
                 if (wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-                    std::wstring clip = GetClipboardText(hwnd_);
-                    std::wstring clean;
-                    for (wchar_t ch : clip) {
-                        if (ch != L'\r' && ch != L'\n') clean.push_back(ch);
+                    std::wstring clean = GetClipboardSingleLine(hwnd_, 512);
+                    if (!clean.empty()) {
+                        if (searchSelectAll_) search_.clear();
+                        searchSelectAll_ = false;
+                        size_t room = search_.size() >= 80 ? 0 : 80 - search_.size();
+                        if (clean.size() > room) clean.resize(room);
+                        if (!clean.empty()) search_ += clean;
+                        InvalidateRect(hwnd_, nullptr, FALSE);
                     }
-                    if (searchSelectAll_) search_.clear();
-                    searchSelectAll_ = false;
-                    if (search_.size() + clean.size() <= 80) search_ += clean;
-                    InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
                 return 0;
@@ -2475,10 +2475,10 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                 if (settingsSearchSelectAll_) settingsSearch_.clear();
                 else if (!settingsSearch_.empty()) settingsSearch_.pop_back();
                 settingsSearchSelectAll_ = false;
-            } else if (ch >= 32) {
+            } else if (ch >= 32 && ch != 127) {
                 if (settingsSearchSelectAll_) settingsSearch_.clear();
                 settingsSearchSelectAll_ = false;
-                settingsSearch_.push_back(ch);
+                if (settingsSearch_.size() < 80) settingsSearch_.push_back(ch);
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -2524,15 +2524,15 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (searchFocused_ && wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-            std::wstring clip = GetClipboardText(hwnd_);
-            std::wstring clean;
-            for (wchar_t ch : clip) {
-                if (ch != L'\r' && ch != L'\n') clean.push_back(ch);
+            std::wstring clean = GetClipboardSingleLine(hwnd_, 512);
+            if (!clean.empty()) {
+                if (settingsSearchSelectAll_) settingsSearch_.clear();
+                settingsSearchSelectAll_ = false;
+                size_t room = settingsSearch_.size() >= 80 ? 0 : 80 - settingsSearch_.size();
+                if (clean.size() > room) clean.resize(room);
+                if (!clean.empty()) settingsSearch_ += clean;
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
-            if (settingsSearchSelectAll_) settingsSearch_.clear();
-            settingsSearchSelectAll_ = false;
-            settingsSearch_ += clean;
-            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
         if (opacityEditing_) {
@@ -2695,6 +2695,10 @@ public:
             std::wstring message = TranslateUi(L"命令注册表自检失败：") + registryIssues.front();
             OutputDebugStringW((L"[LitheMD] " + message + L"\n").c_str());
             ShowToast(message);
+        }
+        if (!settings_.loadWarning.empty()) {
+            OutputDebugStringW((L"[LitheMD] " + settings_.loadWarning + L"\n").c_str());
+            ShowToast(TranslateUi(settings_.loadWarning), 4200);
         }
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -5306,8 +5310,16 @@ private:
                                                       repairMojibake);
         bool reloadOk = false;
         if (!doc) {
-            tab->view->SetError(err.empty() ? L"无法重新加载该文件" : err, tab->path, SourceTextForError(tab->path));
-            tab->error = true;
+            if (automatic) {
+                // A transient read failure must not discard the healthy view
+                // and its in-memory annotations. Keep it and inform the user.
+                OutputDebugStringW((L"[LitheMD] automatic reload failed: " + err + L"\n").c_str());
+                ShowToast(TranslateUi(L"文件暂时无法读取，已保留当前内容"));
+            } else {
+                tab->view->SetError(err.empty() ? L"无法重新加载该文件" : err, tab->path,
+                                    SourceTextForError(tab->path));
+                tab->error = true;
+            }
         } else {
             tab->fileTime = FileWriteTimeUtc(tab->path);
             tab->draftNoticeShown = false;
@@ -5356,8 +5368,13 @@ private:
                                                       settings_.documentLanguage, repairMojibake);
         bool reloadOk = false;
         if (!doc) {
-            splitView_->SetError(err.empty() ? L"无法重新加载该文件" : err, splitPath_,
-                                 SourceTextForError(splitPath_));
+            if (automatic) {
+                OutputDebugStringW((L"[LitheMD] split reload failed: " + err + L"\n").c_str());
+                ShowToast(TranslateUi(L"文件暂时无法读取，已保留当前内容"));
+            } else {
+                splitView_->SetError(err.empty() ? L"无法重新加载该文件" : err, splitPath_,
+                                     SourceTextForError(splitPath_));
+            }
         } else {
             splitView_->SetDocument(std::move(doc), true, true);
             if (wasSource && splitView_->CanSource()) splitView_->SetSource(true);

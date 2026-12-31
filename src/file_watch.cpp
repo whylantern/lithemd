@@ -10,6 +10,10 @@ struct WatchContext {
     UINT message = 0;
     std::wstring directory;
     HANDLE stop = nullptr;
+
+    ~WatchContext() {
+        if (stop) CloseHandle(stop);
+    }
 };
 
 DWORD WINAPI WatchThread(LPVOID param) {
@@ -57,16 +61,20 @@ FileWatcher::~FileWatcher() {
 }
 
 bool FileWatcher::Start(HWND notify, UINT message, const std::wstring& directory) {
-    if (thread_ && _wcsicmp(directory_.c_str(), directory.c_str()) == 0) {
-        notify_ = notify;
-        message_ = message;
-        return true;
-    }
+    // Always recreate the worker so a new target window/message can never be
+    // paired with a stale context. Same-directory starts happen only on tab
+    // switches and the stop event wakes the old worker immediately.
     Stop();
     if (directory.empty()) return false;
     HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!stop) return false;
-    auto* ctx = new WatchContext{ notify, message, directory, stop };
+    HANDLE threadStop = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), stop, GetCurrentProcess(), &threadStop, 0,
+                         FALSE, DUPLICATE_SAME_ACCESS)) {
+        CloseHandle(stop);
+        return false;
+    }
+    auto* ctx = new WatchContext{ notify, message, directory, threadStop };
     HANDLE thread = CreateThread(nullptr, 0, WatchThread, ctx, 0, nullptr);
     if (!thread) {
         delete ctx;
@@ -75,8 +83,6 @@ bool FileWatcher::Start(HWND notify, UINT message, const std::wstring& directory
     }
     thread_ = thread;
     stop_ = stop;
-    notify_ = notify;
-    message_ = message;
     directory_ = directory;
     return true;
 }
@@ -87,10 +93,10 @@ void FileWatcher::Stop() {
         WaitForSingleObject(thread_, 3000);
         CloseHandle(thread_);
     }
+    // The worker owns a duplicate of the stop event, so closing our handles
+    // here is safe even if the wait timed out.
     if (stop_) CloseHandle(stop_);
     thread_ = nullptr;
     stop_ = nullptr;
-    notify_ = nullptr;
-    message_ = 0;
     directory_.clear();
 }

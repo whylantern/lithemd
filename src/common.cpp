@@ -1,5 +1,6 @@
 #include "common.h"
 #include "json.h"
+#include "platform/win32/file_atomic.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -1032,10 +1033,18 @@ bool WriteFileBytes(const std::wstring& path, const std::vector<uint8_t>& data, 
     return true;
 }
 
+bool WriteFileBytesAtomic(const std::wstring& path, const std::vector<uint8_t>& data,
+                          std::wstring* error, bool overwrite) {
+    std::wstring detail;
+    if (lithemd::platform::SaveFileAtomic(path, data, &detail, overwrite)) return true;
+    if (error) *error = detail.empty() ? L"无法写入文件" : L"无法写入文件（" + detail + L"）";
+    return false;
+}
+
 bool WriteTextFile(const std::wstring& path, const std::wstring& text) {
     std::string u = Utf8FromWide(text);
     std::vector<uint8_t> data(u.begin(), u.end());
-    return WriteFileBytes(path, data);
+    return WriteFileBytesAtomic(path, data);
 }
 
 bool FileExists(const std::wstring& path) {
@@ -1250,16 +1259,32 @@ bool SetClipboardText(HWND owner, const std::wstring& text) {
     CloseClipboard();
     return true;
 }
-std::wstring GetClipboardText(HWND owner) {
+std::wstring GetClipboardText(HWND owner, size_t maxChars) {
     if (!OpenClipboard(owner)) return L"";
     std::wstring out;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     if (h) {
         const wchar_t* p = (const wchar_t*)GlobalLock(h);
-        if (p) { out = p; GlobalUnlock(h); }
+        if (p) {
+            size_t cap = GlobalSize(h) / sizeof(wchar_t);
+            if (maxChars < cap) cap = maxChars;
+            out.reserve(std::min<size_t>(cap, 256));
+            for (size_t i = 0; i < cap && p[i]; i++) out.push_back(p[i]);
+            GlobalUnlock(h);
+        }
     }
     CloseClipboard();
     return out;
+}
+
+std::wstring GetClipboardSingleLine(HWND owner, size_t maxChars) {
+    std::wstring raw = GetClipboardText(owner, maxChars);
+    std::wstring clean;
+    clean.reserve(raw.size());
+    for (wchar_t ch : raw) {
+        if (ch != L'\r' && ch != L'\n') clean.push_back(ch);
+    }
+    return clean;
 }
 std::wstring GuidString() {
     GUID g{};
@@ -1692,13 +1717,45 @@ DocKind DetectKind(const std::wstring& path, const std::wstring& text) {
 // ---------------------------------------------------------------- settings
 std::wstring Settings::ResolveConfigPath() {
     std::wstring portable = PathJoin(ExeDir(), L"config.json");
-    if (FileExists(portable)) return portable;
-    std::wstring dir = LocalDataDir();
-    return PathJoin(dir, L"config.json");
+    std::wstring local = PathJoin(LocalDataDir(), L"config.json");
+    if (FileExists(portable)) {
+        // If saving the portable config failed earlier, the fallback copy in
+        // LocalAppData is newer and must win on the next launch.
+        if (FileExists(local) && FileWriteTimeUtc(local) > FileWriteTimeUtc(portable))
+            return local;
+        return portable;
+    }
+    return local;
 }
 
 static std::wstring NodeText(const JNode* n) {
     return n ? n->Text() : L"";
+}
+
+static bool JsonNumberValue(const JNode& node, double& out) {
+    if (node.kind != JKind::Number || !std::isfinite(node.number)) return false;
+    out = node.number;
+    return true;
+}
+
+static double JsonNumberOr(const JNode& node, double fallback) {
+    double value = 0;
+    return JsonNumberValue(node, value) ? value : fallback;
+}
+
+static int JsonIntOr(const JNode& node, int fallback) {
+    double value = 0;
+    if (!JsonNumberValue(node, value)) return fallback;
+    if (value <= (double)INT_MIN) return INT_MIN;
+    if (value >= (double)INT_MAX) return INT_MAX;
+    return (int)value;
+}
+
+static int RoundedClamp(double value, int lo, int hi) {
+    if (!std::isfinite(value)) return lo;
+    if (value <= (double)lo) return lo;
+    if (value >= (double)hi) return hi;
+    return (int)std::lround(value);
 }
 
 void Settings::Clamp() {
@@ -1797,10 +1854,21 @@ Settings Settings::Load() {
     bool presetsLoaded = false;
     bool hadCustomColors = false;
     bool themeLoaded = false;
+    bool corruptConfig = false;
     int legacyTutorialDone = -1;
     std::wstring cfgText;
     std::vector<uint8_t> bytes;
-    if (FileExists(s.configPath) && ReadFileBytes(s.configPath, bytes)) {
+    bool configExists = FileExists(s.configPath);
+    uint64_t configSize = 0;
+    if (configExists) {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(s.configPath.c_str(), GetFileExInfoStandard, &fad)) {
+            configSize = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        }
+    }
+    if (configExists && configSize > 16ull * 1024 * 1024) {
+        corruptConfig = true;
+    } else if (configExists && ReadFileBytes(s.configPath, bytes)) {
         std::wstring enc;
         cfgText = DecodeBytes(bytes, enc);
         JNode root;
@@ -1821,17 +1889,23 @@ Settings Settings::Load() {
                     std::wstring v = ToLower(NodeText(&m.second));
                     s.dark = (v == L"true" || v == L"1");
                 }
-                else if (key == L"zoom") s.zoom = m.second.number > 0 ? m.second.number : 1.0;
-                else if (key == L"fontscale" || key == L"bodyscale")
-                    s.fontScale = m.second.number > 0 ? m.second.number : 1.0;
+                else if (key == L"zoom") {
+                    double v = JsonNumberOr(m.second, s.zoom);
+                    s.zoom = (std::isfinite(v) && v > 0) ? v : 1.0;
+                }
+                else if (key == L"fontscale" || key == L"bodyscale") {
+                    double v = JsonNumberOr(m.second, s.fontScale);
+                    s.fontScale = (std::isfinite(v) && v > 0) ? v : 1.0;
+                }
                 else if (key == L"contentwidth" || key == L"pagewidth")
-                    s.contentWidth = (int)m.second.number;
+                    s.contentWidth = JsonIntOr(m.second, s.contentWidth);
                 else if ((key == L"workspacehistory" || key == L"workspaces") &&
                          m.second.kind == JKind::Array) {
                     s.workspaceHistory.clear();
                     for (auto& it : m.second.items) {
-                        std::wstring v = it.Text();
-                        if (!v.empty()) s.workspaceHistory.push_back(v);
+                        if (s.workspaceHistory.size() >= Settings::MaxWorkspaceHistory) break;
+                        std::wstring v = it.kind == JKind::String ? it.str : L"";
+                        if (!v.empty() && v.size() <= 32768) s.workspaceHistory.push_back(v);
                     }
                 }
                 else if (key == L"workspaceroot") s.workspaceRoot = NodeText(&m.second);
@@ -1848,14 +1922,14 @@ Settings Settings::Load() {
                 else if (key == L"backgroundid" || key == L"backgroundimageid")
                     s.backgroundImageId = NodeText(&m.second);
                 else if (key == L"backgroundopacity" || key == L"backgroundalpha")
-                    s.backgroundOpacity = (int)m.second.number;
+                    s.backgroundOpacity = JsonIntOr(m.second, s.backgroundOpacity);
                 else if (key == L"backgroundfit" || key == L"backgroundmode")
-                    s.backgroundFit = (int)m.second.number;
+                    s.backgroundFit = JsonIntOr(m.second, s.backgroundFit);
                 else if (key == L"backgroundanchor" || key == L"backgroundposition")
-                    s.backgroundAnchor = (int)m.second.number;
-                else if (key == L"wheelstep" || key == L"wheelsteps") s.wheelStep = (int)m.second.number;
+                    s.backgroundAnchor = JsonIntOr(m.second, s.backgroundAnchor);
+                else if (key == L"wheelstep" || key == L"wheelsteps") s.wheelStep = JsonIntOr(m.second, s.wheelStep);
                 else if (key == L"inktools" || key == L"inktoolsvisible")
-                    s.inkToolsVisible = (int)m.second.number;
+                    s.inkToolsVisible = JsonIntOr(m.second, s.inkToolsVisible);
                 else if (key == L"showannotations") {
                     std::wstring v = ToLower(NodeText(&m.second));
                     if (v == L"false" || v == L"0") s.showAnnotations = false;
@@ -1866,8 +1940,8 @@ Settings Settings::Load() {
                     if (v == L"false" || v == L"0") s.restoreSession = false;
                     else if (v == L"true" || v == L"1") s.restoreSession = true;
                 }
-                else if (key == L"canvaswidth") s.canvasWidth = (int)m.second.number;
-                else if (key == L"canvasheight") s.canvasHeight = (int)m.second.number;
+                else if (key == L"canvaswidth") s.canvasWidth = JsonIntOr(m.second, s.canvasWidth);
+                else if (key == L"canvasheight") s.canvasHeight = JsonIntOr(m.second, s.canvasHeight);
                 else if (key == L"canvasdark") {
                     std::wstring v = ToLower(NodeText(&m.second));
                     s.canvasDark = (v == L"true" || v == L"1");
@@ -1892,8 +1966,8 @@ Settings Settings::Load() {
                          m.second.kind == JKind::Array) {
                     s.inkToolbarPresets.clear();
                     for (auto& item : m.second.items)
-                        if (item.kind == JKind::Number) {
-                            s.inkToolbarPresets.push_back((int)item.number);
+                        if (item.kind == JKind::Number && std::isfinite(item.number)) {
+                            s.inkToolbarPresets.push_back(JsonIntOr(item, 0));
                             if (s.inkToolbarPresets.size() >= 5) break;
                         }
                 }
@@ -1901,8 +1975,8 @@ Settings Settings::Load() {
                          m.second.kind == JKind::Array) {
                     s.fullscreenInkPresets.clear();
                     for (auto& item : m.second.items)
-                        if (item.kind == JKind::Number) {
-                            s.fullscreenInkPresets.push_back((int)item.number);
+                        if (item.kind == JKind::Number && std::isfinite(item.number)) {
+                            s.fullscreenInkPresets.push_back(JsonIntOr(item, 0));
                             if (s.fullscreenInkPresets.size() >= 3) break;
                         }
                 }
@@ -1911,9 +1985,9 @@ Settings Settings::Load() {
                     s.fullscreenToolbarTop = (v == L"true" || v == L"1");
                 }
                 else if (key == L"fullscreenpenwidth")
-                    s.fullscreenPenWidth = (int)m.second.number;
+                    s.fullscreenPenWidth = JsonIntOr(m.second, s.fullscreenPenWidth);
                 else if (key == L"fullscreenerasersize")
-                    s.fullscreenEraserSize = (int)m.second.number;
+                    s.fullscreenEraserSize = JsonIntOr(m.second, s.fullscreenEraserSize);
                 else if (key == L"fullscreentwofingerpan") {
                     std::wstring v = ToLower(NodeText(&m.second));
                     s.fullscreenTwoFingerPan = (v == L"true" || v == L"1");
@@ -1923,7 +1997,8 @@ Settings Settings::Load() {
                 else if (key == L"tutorials" && m.second.kind == JKind::Object) {
                     s.tutorialState.clear();
                     for (auto& tm : m.second.members) {
-                        if (tm.first.empty()) continue;
+                        if (tm.first.empty() || tm.first.size() > 160 ||
+                            s.tutorialState.size() >= 512) continue;
                         int done = 0;
                         if (tm.second.kind == JKind::Bool) done = tm.second.boolean ? 1 : 0;
                         else if (tm.second.kind == JKind::Number) done = tm.second.number >= 1 ? 1 : 0;
@@ -1937,9 +2012,11 @@ Settings Settings::Load() {
                 else if (key == L"tutorialprogress" && m.second.kind == JKind::Object) {
                     s.tutorialProgress.clear();
                     for (auto& tm : m.second.members) {
-                        if (tm.first.empty() || tm.second.kind != JKind::Number) continue;
-                        int step = (int)tm.second.number;
-                        if (step >= 0) s.tutorialProgress[tm.first] = step;
+                        if (tm.first.empty() || tm.first.size() > 160 ||
+                            tm.second.kind != JKind::Number || !std::isfinite(tm.second.number) ||
+                            s.tutorialProgress.size() >= 1024) continue;
+                        int step = RoundedClamp(tm.second.number, 0, 100000);
+                        if (tm.second.number >= 0) s.tutorialProgress[tm.first] = step;
                     }
                 }
                 else if (key == L"tutorialcompleted") {
@@ -1954,15 +2031,19 @@ Settings Settings::Load() {
                     if (legacyTutorialDone < 0) legacyTutorialDone = (v == L"true" || v == L"1") ? 1 : 0;
                 }
                 else if (key == L"documentlanguage" || key == L"doclanguage" || key == L"language")
-                    s.documentLanguage = ParseLanguage(NodeText(&m.second));
+                    s.documentLanguage = m.second.kind == JKind::String
+                        ? ParseLanguage(m.second.str)
+                        : DocLanguage::Auto;
                 else if (key == L"shortcuts" && m.second.kind == JKind::Object) {
                     s.shortcuts.clear();
                     for (auto& sm : m.second.members) {
+                        if (s.shortcuts.size() >= 512) break;
                         std::wstring cmd = ToLower(Trim(sm.first));
-                        if (cmd.empty()) continue;
+                        if (cmd.empty() || cmd.size() > 160) continue;
                         std::vector<ShortcutKey> keys;
                         if (sm.second.kind == JKind::Array) {
                             for (auto& item : sm.second.items) {
+                                if (keys.size() >= 8) break;
                                 ShortcutKey keyValue;
                                 if (item.kind == JKind::String && ParseShortcut(item.Text(), keyValue))
                                     keys.push_back(keyValue);
@@ -1977,20 +2058,26 @@ Settings Settings::Load() {
                 else if (key == L"recent" && m.second.kind == JKind::Array) {
                     s.recent.clear();
                     for (auto& it : m.second.items) {
-                        std::wstring v = it.Text();
-                        if (!v.empty()) s.recent.push_back(v);
+                        if (s.recent.size() >= Settings::MaxRecent) break;
+                        std::wstring v = it.kind == JKind::String ? it.str : L"";
+                        if (!v.empty() && v.size() <= 32768) s.recent.push_back(v);
                     }
                 }
                 else if ((key == L"recentblocked" || key == L"recentdeleted") &&
                          m.second.kind == JKind::Array) {
                     s.recentBlocked.clear();
                     for (auto& it : m.second.items) {
-                        std::wstring v = it.Text();
-                        if (!v.empty()) s.recentBlocked.push_back(v);
+                        if (s.recentBlocked.size() >= Settings::MaxRecent) break;
+                        std::wstring v = it.kind == JKind::String ? it.str : L"";
+                        if (!v.empty() && v.size() <= 32768) s.recentBlocked.push_back(v);
                     }
                 }
             }
+        } else {
+            corruptConfig = true;
         }
+    } else if (configExists) {
+        s.loadWarning = L"设置文件无法读取，已使用默认设置";
     }
     if (!loaded) {
         std::wstring legacy = PathJoin(LocalDataDir(), L"state.ini");
@@ -2044,7 +2131,21 @@ Settings Settings::Load() {
     // once; any other explicit selection is preserved.
     if (s.inkToolsVisible == 87) s.inkToolsVisible = Settings::DefaultInkTools;
     s.Clamp();
-    if (!FileExists(s.configPath)) s.Save();
+    if (corruptConfig) {
+        // Keep the damaged file as a recovery copy instead of silently
+        // overwriting it, then start clean so the next launch works.
+        std::wstring backup = s.configPath + L".corrupt";
+        for (int i = 1; i < 100 && FileExists(backup); i++)
+            backup = s.configPath + L".corrupt." + std::to_wstring(i);
+        if (MoveFileExW(s.configPath.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            s.loadWarning = L"配置文件已损坏，已备份并恢复默认设置";
+            s.Save();
+        } else {
+            s.loadWarning = L"配置文件已损坏或无法备份，当前已使用默认设置";
+        }
+    } else if (!FileExists(s.configPath)) {
+        s.Save();
+    }
     return s;
 }
 

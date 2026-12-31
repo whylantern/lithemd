@@ -18,6 +18,14 @@ namespace {
 constexpr int kClientW = 900;
 constexpr int kClientH = 560;
 
+bool WriteExportFile(const std::wstring& path, const std::vector<uint8_t>& bytes,
+                     std::wstring* error) {
+    std::wstring detail;
+    if (WriteFileBytesAtomic(path, bytes, &detail)) return true;
+    if (error) *error = L"无法写入文件";
+    return false;
+}
+
 std::wstring SafeFileName(const std::wstring& title) {
     std::wstring out = title.empty() ? L"导出图片" : title;
     for (wchar_t& c : out) {
@@ -185,7 +193,7 @@ bool WriteRasterPdf(const std::wstring& path, const std::vector<PdfRasterPage>& 
     out += "trailer\n<< /Size " + std::to_string(objectCount + 1) + " /Root 1 0 R >>\n";
     out += "startxref\n" + std::to_string(xref) + "\n%%EOF\n";
     std::vector<uint8_t> bytes(out.begin(), out.end());
-    return WriteFileBytes(path, bytes, error);
+    return WriteExportFile(path, bytes, error);
 }
 
 } // namespace
@@ -545,7 +553,7 @@ void ExportWindow::Export() {
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
             }
-            if (!WriteFileBytes(file, png, &err)) {
+            if (!WriteExportFile(file, png, &err)) {
                 notice_ = err.empty() ? L"无法写入文件" : err;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
@@ -607,7 +615,7 @@ void ExportWindow::Export() {
             wchar_t suffix[32];
             swprintf(suffix, 32, L"-%02d.png", pageIndex + 1);
             std::wstring pagePath = base + suffix;
-            if (!WriteFileBytes(pagePath, png, &err)) {
+            if (!WriteExportFile(pagePath, png, &err)) {
                 notice_ = err.empty() ? L"无法写入文件" : err;
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;

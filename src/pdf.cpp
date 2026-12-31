@@ -74,7 +74,7 @@ bool ExtractEmbeddedDll(const std::wstring& target) {
         }
     }
     std::vector<uint8_t> bytes((const uint8_t*)data, (const uint8_t*)data + size);
-    return WriteFileBytes(target, bytes, nullptr);
+    return WriteFileBytesAtomic(target, bytes, nullptr);
 }
 
 template <class T>

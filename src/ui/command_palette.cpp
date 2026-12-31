@@ -324,19 +324,18 @@ LRESULT CALLBACK PaletteProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) && s->owner) {
-            std::wstring clip = GetClipboardText(s->owner);
-            std::wstring clean;
-            for (wchar_t ch : clip) {
-                if (ch != L'\r' && ch != L'\n') clean.push_back(ch);
-            }
+            std::wstring clean = GetClipboardSingleLine(s->owner, 512);
             if (!clean.empty()) {
                 if (s->selectAll) s->query.clear();
-                if (s->query.size() + clean.size() <= 160) {
+                s->selectAll = false;
+                size_t room = s->query.size() >= 160 ? 0 : 160 - s->query.size();
+                if (clean.size() > room) clean.resize(room);
+                if (!clean.empty()) {
                     s->query += clean;
                     s->selected = 0;
                     Refilter(*s);
-                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }

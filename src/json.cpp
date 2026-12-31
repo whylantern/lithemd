@@ -1,4 +1,5 @@
 #include "json.h"
+#include <cerrno>
 #include <cwchar>
 #include <cmath>
 #include <cstdlib>
@@ -34,6 +35,8 @@ struct Parser {
     size_t p = 0;
     std::wstring err;
     int depth = 0;
+    size_t nodes = 0;
+    static constexpr size_t kMaxNodes = 2000000;
 
     explicit Parser(const std::wstring& text) : s(text) {}
 
@@ -134,25 +137,44 @@ struct Parser {
     bool ParseNumber(JNode& out) {
         size_t start = p;
         if (Peek() == L'-') p++;
+        size_t digitsStart = p;
         while (p < s.size() && s[p] >= L'0' && s[p] <= L'9') p++;
+        if (p == digitsStart) return Fail(L"数字格式无效");
         if (Peek() == L'.') {
             p++;
+            size_t fractionStart = p;
             while (p < s.size() && s[p] >= L'0' && s[p] <= L'9') p++;
+            if (p == fractionStart) return Fail(L"数字格式无效");
         }
         if (Peek() == L'e' || Peek() == L'E') {
             p++;
             if (Peek() == L'+' || Peek() == L'-') p++;
+            size_t exponentStart = p;
             while (p < s.size() && s[p] >= L'0' && s[p] <= L'9') p++;
+            if (p == exponentStart) return Fail(L"数字格式无效");
         }
         if (p == start || (p == start + 1 && s[start] == L'-')) return Fail(L"数字格式无效");
+        std::wstring raw = s.substr(start, p - start);
+        errno = 0;
+        wchar_t* end = nullptr;
+        double value = wcstod(raw.c_str(), &end);
+        if (errno == ERANGE || !end || *end != 0 || !std::isfinite(value))
+            return Fail(L"数字超出范围");
         out.kind = JKind::Number;
-        out.raw = s.substr(start, p - start);
-        out.number = wcstod(out.raw.c_str(), nullptr);
+        out.raw = std::move(raw);
+        out.number = value;
         return true;
     }
 
     bool ParseValue(JNode& out) {
-        if (++depth > 512) return Fail(L"JSON 嵌套过深");
+        if (++depth > 512) {
+            depth--;
+            return Fail(L"JSON 嵌套过深");
+        }
+        if (++nodes > kMaxNodes) {
+            depth--;
+            return Fail(L"JSON 内容过于庞大");
+        }
         Skip();
         if (Eof()) return Fail(L"内容意外结束");
         wchar_t c = Peek();

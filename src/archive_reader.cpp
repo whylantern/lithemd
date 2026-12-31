@@ -573,13 +573,9 @@ bool ArchiveReader::ExtractAll(const std::wstring& destDir, const std::wstring& 
         if (!Read(i, password, data, &readError))
             return fail(readError.empty() ? L"解压失败：" + entry.name : readError);
         if (!overwrite && FileExists(full)) return fail(L"目标文件已存在：" + entry.name);
-        std::wstring part = full + L".lithemd-part";
-        if (!WriteFileBytes(part, data, &readError)) return fail(L"写入失败：" + entry.name);
-        if (!MoveFileExW(part.c_str(), full.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(part.c_str());
+        std::wstring writeError;
+        if (!WriteFileBytesAtomic(full, data, &writeError, overwrite))
             return fail(L"无法写入文件：" + entry.name);
-        }
     }
     return true;
 }

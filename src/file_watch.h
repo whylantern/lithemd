@@ -16,8 +16,6 @@ public:
     const std::wstring& Directory() const { return directory_; }
 
 private:
-    HWND notify_ = nullptr;
-    UINT message_ = 0;
     std::wstring directory_;
     HANDLE thread_ = nullptr;
     HANDLE stop_ = nullptr;
