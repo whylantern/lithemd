@@ -2,7 +2,7 @@
 
 GitHub：<https://github.com/whylantern/lithemd>
 
-轻量、离线、单文件的 Windows 本地文档阅读器。使用 **C++20 + Win32 + Direct2D/DirectWrite** 编写，不依赖 .NET Framework、Java、Electron 或浏览器运行时。
+轻量、离线、单文件的 Windows 本地文档阅读器。使用 **C++20 + Win32 + Direct2D/DirectWrite** 编写，采用 Edge 风格原生界面，不依赖 .NET Framework、Java、Electron 或浏览器运行时。
 
 编译产物 `dist\lithemd.exe` 约 10 MB（内嵌 PDFium），在 Windows 10 1903+ / Windows 11 上直接双击即可运行。
 
@@ -56,10 +56,10 @@ PDF、Office 和图片等已支持的二进制文档不受影响。
 
 ### 格式实现说明
 
-- **DOCX / XLSX**：直接解析 OOXML 的 ZIP + XML，不依赖 Office 或 Open XML SDK。
+- **DOCX / XLSX**：使用 `vendor/miniz.c` 解包 OOXML，再由 `vendor/pugixml`（1.16）解析 XML 后映射到现有 XML 模型，不依赖 Office 或 Open XML SDK。
 - **DOC / XLS**：直接读取 OLE Compound File、Word FIB/片段表和 Excel BIFF8 记录；只提取文本或单元格值，不保留原始分页和样式。
-- **PDF**：内嵌 [PDFium](https://pdfium.googlesource.com/pdfium/)（BSD 许可）作为 RCDATA 资源，首次打开 PDF 时解压到 `%LOCALAPPDATA%\lithemd\`。它不依赖 Adobe、Edge 或 .NET。
-- **Markdown / LaTeX**：自研 Markdown 块级/行内解析器和轻量 LaTeX 排版器；分式、根式、上下标、矩阵、cases、绝对值、取整括号、`\mid`、`\bmod` 等使用 DirectWrite 实际排版。
+- **PDF**：内嵌 [PDFium](https://pdfium.googlesource.com/pdfium/)（BSD 许可）作为 RCDATA 资源，首次打开 PDF 时解压到 `%LOCALAPPDATA%\lithemd\`；支持逐页渲染、滚动缓存和基于已有文本层的查找，不做 OCR，也不依赖 Adobe、Edge 或 .NET。
+- **Markdown / LaTeX**：块级与行内解析由 [md4c](https://github.com/mity/md4c)（0.6.0）驱动，再经由 LitheMD 文档模型完成代码高亮、表格、脚注、告警、emoji、上下标、高亮和 LaTeX 数学片段映射；轻量 LaTeX 排版器支持分式、根式、上下标、矩阵、cases、绝对值、取整括号、`\mid`、`\bmod`，并使用 DirectWrite 实际排版。
 
 ## 快速开始
 
@@ -90,8 +90,9 @@ PDF、Office 和图片等已支持的二进制文档不受影响。
 - **工作区三态**：完整侧栏 / 48 DIP 图标栏 / 隐藏；图标栏点击文件夹展开，状态持久化到 `config.json`
 - **自绘 Flyout**：“打开 ▾”使用 Direct2D 菜单，支持键盘导航；鼠标从按钮斜向移入菜单走安全三角，不会误关
 - **自适应主页**：欢迎区 + 最近打开/最近工作区卡片；宽屏并排、窄屏纵向；卡片内滚动列表，卡片外滚动整页；过长的目录自动换行；版本与 MIT 许可信息统一放在设置底部
-- **多文件标签页**：同时打开多个文档，标签切换；关闭当前文件回到主页
-- 浅色 / 深色主题，覆盖正文、代码、表格、JSON 树、PDF 页框、图片、滚动条和设置窗口
+- **Edge 风格界面**：蓝白、深色、暖纸、护眼四套主题；统一标签栏、工具栏、菜单、设置页和画笔工具栏的间距、圆角、悬停与按压反馈；单一调色板来源，覆盖正文、代码、表格、JSON 树、PDF 页框、图片、滚动条和所有子窗口
+- **命令注册表与命令面板**：工具栏、菜单和快捷键共用稳定命令注册表；`Ctrl+Shift+P` 打开命令面板，可按中文标题、英文 key 和快捷键搜索并执行；菜单自动显示快捷键与禁用原因；快捷键设置支持 `Ctrl+F` 搜索和冲突检测
+- **多文件标签页**：同时打开多个标签页，支持关闭、切换与「上一个/下一个标签」；关闭当前文件回到主页
 - **背景图片**：支持 PNG / JPEG / BMP / GIF / TIFF / WEBP / ICO；透明度 5%–60%（默认 15%）；铺满裁剪、完整显示、拉伸、平铺；铺满时可选择 3×3 裁剪位置；选择后自动复制到配置目录并生成 ID，原图移动或删除不影响背景
 - 图片查看、未知格式按文本打开
 - **中键自动滚动**：单击中键出现方向指示，移动光标即可持续滚动；15 DIP 死区，速度随距离和视口自适应；左键、再次中键、`Esc`、滚轮或失去焦点时退出
@@ -99,19 +100,20 @@ PDF、Office 和图片等已支持的二进制文档不受影响。
 - 滚轮速度 1–10 档可调，持久化到外部 `config.json`
 - 预览 / 源码一键切换（Markdown、JSON、Notebook、对话、CSV、纯文本）
 - **源码编辑 + 实时预览**：Markdown/Text 按 `Ctrl+E` 进入编辑，左侧原生编辑器、右侧实时预览；`Ctrl+S` 保存；保持原编码、BOM 和 CRLF/LF；超过 8 MiB 或只读文件不显示编辑入口
-- **原子保存**：同目录临时文件 + `ReplaceFileW`，失败不截断原文件；保存后更新标题与文件时间
+- **原子保存**：同目录唯一临时文件 + 写入后刷盘 + `ReplaceFileW`/`MoveFileEx` 替换，失败不截断原文件；覆盖开关支持 no-overwrite 写入，异常退出不会覆盖其他同名临时文件
 - **教程 v1**：内置 4 步上手 + 外部 `tutorials/*.json`（优先读取 `config.json` 同目录）；四块遮罩聚光、目标边框、卡片滑入、拦截点击、跟随主题与主窗口位置；设置「教程」抽屉可重播，每教程完成状态与当前步骤独立保存
 - **设置搜索/卡片**：设置页支持关键词过滤侧栏；分区使用卡片背景；侧栏收起后悬停展开二级菜单，展开/收起仍由专用按钮控制
 - **现代确认卡片**：未保存修改、清空本地数据使用自绘 Direct2D Modal/Popconfirm，支持键盘与危险操作样式
 - 代码块和表格单元格悬停显示复制按钮，点击写入剪贴板
-- **画笔注释**：以文档为画布，在正文、表格、源码、PDF 和图片上直接书写；支持画笔/橡皮、文字、直线、箭头、矩形、椭圆、颜色、粗细、撤销和清空；按住 `Shift` 可画直线、把线/箭头吸附到 8 方向、把矩形变正方形、把椭圆变正圆
-- **选择与组合**：以一条笔迹/一个图形/一段文字为单位选择，支持移动、缩放、旋转、复制、粘贴、组合、取消组合和删除
+- **画笔注释**：以文档为画布，在正文、表格、源码、PDF 和图片上直接书写；支持画笔/橡皮、文字、直线、箭头、矩形、椭圆、颜色、粗细、撤销、重做和清空；笔迹平滑通过 Windows Ink 原生贝塞尔拟合完成；按住 `Shift` 可画直线、把线/箭头吸附到 8 方向、把矩形变正方形、把椭圆变正圆
+- **全屏桌面笔迹**：可进入覆盖虚拟桌面的透明批注层，鼠标工具点击穿透；工具栏可拖动、收缩到屏幕边缘，右键画笔/橡皮弹出大小预置条；批注与主窗口解耦，最小化主窗口不会隐藏批注
+- **选择、组合与评论**：以一条笔迹/一个图形/一段文字或高亮对象为单位选择，支持移动、缩放、旋转、复制、粘贴、组合、取消组合和删除；高亮与评论可作为对象管理并随笔记保存
 - **统一文本选择与复制**：富文本/分页文档、源码视图、JSON 树和 CSV/Excel 单元格范围共用一套选区模型；拖动选择后显示复制条，`Ctrl+A` 全选、`Ctrl+C` 复制选区
-- **笔记保存**：每个文档一个 JSON，保存在 `config.json` 同目录的 `lithemd-notes/`；打开时自动加载，`Ctrl+S` 或顶部“保存”按钮手动保存，不自动保存
+- **笔记保存**：每个文档一个 JSON，保存在 `config.json` 同目录的 `lithemd-notes/`；打开时自动加载，`Ctrl+S` 或顶部“保存”按钮手动保存，不自动保存；可一键隐藏/显示全部批注
 - **PDF 文字荧光笔**：拖动框选文字后高亮；扫描版 PDF 自动退化为矩形荧光笔
-- **分页阅读**：通过通用 `PagedDocument` 分页接口接入（不对单一格式写特例）：`Ctrl+F` 查找已有文本层（不做 OCR）、上一/下一匹配与高亮、工具栏页码跳转、适合宽度/适合高度/整页视图预设、双页视图；适高或整页时 `PageUp/PageDown` 按页翻页；Markdown 等非分页格式不显示这些入口且快捷键不触发
+- **分页阅读**：通过通用 `PagedDocument` 分页接口接入（不对单一格式写特例）：`Ctrl+F` 查找已有文本层（不做 OCR）、上一/下一匹配与高亮、工具栏页码跳转、适合宽度/适合高度/整页视图预设、双页视图；适高或整页时 `PageUp/PageDown` 按页翻页；每个分页文档的批注按页独立保存并随页面等比缩放；Markdown 等非分页格式不显示这些入口且快捷键不触发
 - **键盘导航与可访问性**：`F6` 聚焦工具栏，方向键或 `Tab` 移动焦点，`Enter`/`Space` 激活按钮，`Esc` 返回正文；`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换标签页；工具栏提供可见焦点环
-- **触屏手势**：单指平移带惯性滚动，双指捏合以手势焦点为中心缩放；支持触摸屏与精确式触控板
+- **触屏手势**：单指平移带惯性滚动，双指捏合以手势焦点为中心缩放；支持触摸屏与精确式触控板；支持分页与重排视图焦点保持
 - Markdown 与 Notebook 标题大纲（`Ctrl+B`），滚动正文时自动高亮当前章节
 - **路径输入**：`Ctrl+L` 粘贴文件、文件夹或 ZIP 路径，支持 `%USERPROFILE%`、`~` 和相对路径
 - **文件夹工作区**：`Ctrl+Shift+O` 打开文件夹，左侧分层目录树；根目录先显示，后台预加载向下 3 层，展开文件夹再加载向下 3 层，当前目录不截断
@@ -124,7 +126,8 @@ PDF、Office 和图片等已支持的二进制文档不受影响。
 - **批注草稿保护**：批注修改延时写入草稿，异常退出后重新打开自动恢复并提示未保存；正式保存、放弃或清空批注时清理草稿
 - **ZIP**：浏览条目、预览、解压选中或全部；`ArchiveReader` 防止 Zip Slip、绝对路径和压缩炸弹
 - **朗读**：调用 Windows 自带离线语音合成（SAPI），朗读当前选区或当前文档；工具栏支持暂停/继续/停止，`Ctrl+Alt+R` 快速开始
-- **分屏与演示**：分屏菜单支持当前文档对照、选择右侧文档或在右侧打开其他标签页；`F11` 进入无边框演示，`Esc` 退出
+- **分屏与演示**：分屏菜单支持并排当前文档、选择右侧文档或在右侧打开其他标签页；左右视图可独立保留不同文档与阅读位置，切标签不会覆盖固定右侧文档；`F11` 进入无边框演示，`Esc` 退出
+- **稳定性**：配置损坏或超限时自动备份并恢复默认设置；配置文件、会话、阅读位置、笔记与草稿采用原子写入；JSON 与笔记/会话数据加载有有限值、深度和数量上限；文件监视器句柄生命周期加固；自动重载失败时保留当前内容并显示提示
 - **富 Markdown**：脚注、GitHub Alerts、emoji、`==高亮==`、`^上标^`、`~下标~`
 - UTF-8 默认优先；支持 UTF-8 BOM、UTF-16/32、GB18030/GBK、Big5、Shift-JIS、EUC-KR、Windows-125x、Latin-1、ANSI 手动切换与自动识别
 - 文档语言选项（自动/简中/繁中/日/韩/西文）和常见乱码自动修复，可在顶部“编码”菜单调整
@@ -150,6 +153,7 @@ PDF、Office 和图片等已支持的二进制文档不受影响。
 | `F5` / `Ctrl+R` | 重新加载 |
 | `Ctrl+1` | 预览模式 |
 | `Ctrl+2` | 源码模式 |
+| `Ctrl+E` | 进入/退出 Markdown 或纯文本源码编辑 |
 | `Ctrl+Shift+A` | 打开/关闭画笔注释 |
 | `Ctrl+Z` | 画笔模式下撤销 |
 | `Ctrl+Y` | 画笔模式下重做 |
@@ -170,7 +174,7 @@ PDF、Office 和图片等已支持的二进制文档不受影响。
 | 鼠标滚轮 | 按设置的滚动速度滚动 |
 | 中键单击后移动 | 自动滚动，释放中键后保持；左键 / 再次中键 / `Esc` 退出 |
 
-> 设置 → 快捷键可录制并保存到 `config.json` 的 `shortcuts`。应用命令和文档导航键均可自定义；重复绑定先到先得并提示。`Ctrl+Shift+Z` 和小键盘缩放不是默认键，需要时可自行录制。  
+> 设置 → 快捷键可录制并保存到 `config.json` 的 `shortcuts`；快捷键窗口支持 `Ctrl+F` 搜索、冲突检测、单项恢复默认与全部恢复默认。应用命令和文档导航键均可自定义；重复绑定先到先得并提示。`Ctrl+Shift+Z` 和小键盘缩放不是默认键，需要时可自行录制。
 > 笔记文件位于 `config.json` 同目录的 `lithemd-notes/<路径哈希>.json`，只保存当前文档，不写入原文件。
 
 ## 配置文件
@@ -183,20 +187,27 @@ PDF、Office 和图片等已支持的二进制文档不受影响。
 ```json
 {
   "theme": "light",
+  "themeId": "blue",
   "zoom": 1.00,
   "fontScale": 1.00,
   "contentWidth": 1040,
   "workspaceHistory": [],
   "workspaceRoot": "",
   "workspaceVisible": false,
+  "workspaceRail": false,
   "wheelStep": 3,
-  "inkToolsVisible": 87,
+  "showAnnotations": true,
+  "restoreSession": true,
+  "uiLanguage": "zh-CN",
+  "inkToolsVisible": 127,
   "recent": [],
   "recentBlocked": []
 }
 ```
 
-`inkToolsVisible` 是画笔工具按钮的位掩码，默认 `87`：
+`themeId` 支持 `blue`（蓝白）、`dark`（深色）、`warm`（暖纸）、`green`（护眼）；`theme` 保留旧版 `light`/`dark` 兼容字段。`restoreSession` 控制启动时恢复标签页与分屏会话，`showAnnotations` 控制批注汇总显隐；快捷键、调色盘、背景图、教程状态和全屏笔迹设置也保存在同一 `config.json` 中。
+
+`inkToolsVisible` 是画笔工具按钮的位掩码，默认 `127`（全部工具显示）；可按位隐藏不常用的工具：
 
 | 位 | 工具 |
 | --- | --- |
@@ -208,7 +219,7 @@ PDF、Office 和图片等已支持的二进制文档不受影响。
 | 5 | 圆 |
 | 6 | 字 |
 
-默认显示笔、擦、线、框、字；箭和圆收进工具条的“更多”隐藏栏。设置窗口可直接勾选调整，并支持“复制配置”把完整 JSON 写入剪贴板。
+默认全部显示；可在设置窗口勾选调整每个工具的主栏/隐藏栏位置，并支持“复制配置”把完整 JSON 写入剪贴板。
 
 首次启动会把旧版 `%LOCALAPPDATA%\openmd` 中的配置、最近记录和笔记迁移到 `%LOCALAPPDATA%\lithemd`。设置窗口可以直接打开、复制路径、复制配置内容或定位配置文件。
 
@@ -246,7 +257,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 dist\lithemd.exe
 ```
 
-脚本会编译 `src\*.cpp`、`vendor\miniz.c`，用 `windres` 编译图标、manifest 和内嵌 PDFium。`vendor\pdfium\pdfium.dll` 和 `tools\w64devkit` 必须保留在源码树中。
+脚本会编译 `src` 下的全部 `*.cpp`、`vendor\miniz.c`、`vendor\md4c\md4c.c` 和 `vendor\pugixml\pugixml.cpp`，用 `windres` 编译图标、manifest 和内嵌 PDFium。`vendor\pdfium\pdfium.dll`、`vendor\md4c`、`vendor\pugixml` 和 `tools\w64devkit` 必须保留在源码树中。
 
 每次构建前，旧的 `dist` 会以时间戳重命名并归档到 `.old\dist-YYYYMMDD-HHmmss`；`.old/` 已加入 `.gitignore`，不会污染版本库。
 
@@ -257,37 +268,48 @@ lithemd/
 ├─ build.ps1 / build.bat      构建脚本 / 双击包装器
 ├─ app.manifest               DPI / 系统兼容性清单
 ├─ README.md / LICENSE        说明与许可证
-├─ docs/                      需求、架构、格式、背景图、2.6 规划与版本记录
-│  ├─ 2.6.0.0-PLAN.md         2.6 任务与验收
+├─ docs/                      需求、架构、格式、背景图、设计规范与版本记录
+│  ├─ ARCHITECTURE.md         分层、模块边界、数据流与已知边界
+│  ├─ FORMATS.md              各文档格式的解析/渲染实现说明
+│  ├─ REQUIREMENTS.md         全局约束与任务执行规则
 │  ├─ DEV-GLOSSARY.md         开发者术语表
 │  ├─ UI-VIBE-CODING.md       UI 规范与组件配方
 │  ├─ PLUGIN-API.md           扩展/插件接口设计
 │  ├─ TUTORIAL-FORMAT.md      教程格式设计
 │  ├─ OPEN-INTERFACE.md       开放接口设计
-│  └─ PROMPTING.md            规则注入与上下文说明
+│  ├─ PROMPTING.md            规则注入与上下文说明
+│  └─ versionrenew.txt        版本更新记录
 ├─ assets/lithemd.ico          程序图标
 ├─ tutorials/                  教程 JSON 示例（复制到 config 同目录使用）
 ├─ src/                       C++ 源码
 │  ├─ main.cpp                入口
-│  ├─ app.cpp                 主窗口、工具栏、设置窗口、文件关联
-│  ├─ view.cpp / outline.cpp  文档视图、源码视图、JSON 树、表格、PDF、大纲
+│  ├─ app.cpp                 主窗口、标签、命令分发、设置窗口、文件关联
+│  ├─ view*.cpp / outline.cpp 文档视图、分页视图、选择、笔迹与大纲
+│  ├─ overlay.cpp             全屏桌面笔迹叠加层
 │  ├─ workspace_model/view   工作区模型、分层预加载与左侧树
-│  ├─ workspace_scan.cpp     后台目录缓存与扫描器
-│  ├─ archive_reader/window  ZIP 目录、解密、解压与浏览窗口
-│  ├─ path_util / file_watch 路径解析、目录监听
+│  ├─ workspace_scan.cpp      后台目录缓存与扫描器
+│  ├─ archive_reader/window   ZIP 目录、解密、解压与浏览窗口
+│  ├─ session_state.cpp       阅读会话保存与恢复
+│  ├─ speech_reader.cpp       Windows SAPI 离线朗读
+│  ├─ path_util / file_watch  路径解析、目录监听
 │  ├─ dialogs.cpp             路径、密码、文件夹选择器
+│  ├─ export.cpp              图片/PDF 导出
 │  ├─ file_policy.cpp         不支持二进制类型特判
 │  ├─ render.cpp              Direct2D / DirectWrite / WIC 渲染
-│  ├─ markdown.cpp            Markdown 解析与代码高亮
+│  ├─ markdown.cpp            md4c 驱动的 Markdown 解析与代码高亮
 │  ├─ latex.cpp               LaTeX → DirectWrite 数学排版
-│  ├─ office.cpp              DOCX / XLSX
-│  ├─ legacy.cpp / ole.cpp    DOC / XLS 与 OLE 复合文档
-│  ├─ pdf.cpp                 PDFium 动态加载与位图转换
-│  ├─ zip.cpp / xml.cpp       OOXML 所需的 ZIP / XML
+│  ├─ office.cpp / legacy.cpp / ole.cpp  DOCX / XLSX / DOC / XLS
+│  ├─ pdf.cpp                 PDFium 动态加载与分页文本层
+│  ├─ zip.cpp / xml.cpp       OOXML 所需的 ZIP / pugixml XML
+│  ├─ core/                   可移植核心：分页接口、文本搜索、编辑会话、编码、教程模型
+│  ├─ platform/win32/         Win32 封装：原子保存、代码页转换、Windows Ink 拟合
+│  ├─ ui/                     命令注册表、命令面板、设计 token、动效、控件/浮层/抽屉/教程
 │  └─ common.cpp / json.cpp   编码、配置、JSON
 ├─ tools/w64devkit/           内置 GCC 16.2.0（仅构建时使用）
 ├─ vendor/
 │  ├─ miniz.c / miniz.h       ZIP/DEFLATE（公共领域）
+│  ├─ md4c/                   Markdown/GFM 解析（MIT）
+│  ├─ pugixml/                OOXML XML 解析（MIT）
 │  └─ pdfium/                 PDFium DLL、头文件、许可证
 └─ dist/lithemd.exe            编译产物（不纳入版本库）
 ```
@@ -300,12 +322,14 @@ lithemd/
 - 超大 Markdown / Notebook / 对话记录会自动进入源码模式，避免界面卡顿。
 - `.doc` / `.xls` 是兼容读取模式，不保证与 Word / Excel 的排版一致。
 - PDF 受密码保护时会提示；当前版本不支持输入密码。
-- 2.6.0.0：新增 Markdown/Text 源码编辑 + 实时预览、编码保持、原子保存、现代 UI 组件与教程系统；任务与验收见 [docs/2.6.0.0-PLAN.md](docs/2.6.0.0-PLAN.md)。
+- 2.7.0.0：Edge 风格界面重构与四套主题、命令注册表/命令面板/快捷键搜索、通用分页阅读与文本查找、离线朗读、异文档分屏、阅读会话恢复、批注草稿保护、全屏桌面笔迹、Windows Ink 笔迹平滑以及稳定性/健壮性加固；完整记录见 [docs/versionrenew.txt](docs/versionrenew.txt)。
 
 ## 第三方组件
 
-- [PDFium](https://pdfium.googlesource.com/pdfium/)：BSD 3-Clause，用于 PDF 渲染。
+- [PDFium](https://pdfium.googlesource.com/pdfium/)：BSD 3-Clause，用于 PDF 渲染与文本层提取。
 - [miniz](https://github.com/richgel999/miniz)：MIT / public domain，用于 OOXML ZIP。
+- [md4c](https://github.com/mity/md4c)：MIT，用于 Markdown/GFM 解析。
+- [pugixml](https://github.com/zeux/pugixml)：MIT，用于 DOCX / XLSX 的 XML 解析。
 
 ## 贡献者
 

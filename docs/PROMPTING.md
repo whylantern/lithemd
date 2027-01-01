@@ -34,10 +34,11 @@
 ## 3. 本项目的落地
 
 - `AGENTS.md`：硬约束、构建命令、歧义规则、文档索引。
+- `docs/REQUIREMENTS.md` 第 3 节：当前任务编号与验收，发布后清空。
+- `docs/ARCHITECTURE.md` 与 `docs/FORMATS.md`：模块边界、数据流与格式实现。
 - `docs/UI-VIBE-CODING.md`：UI token/组件/验收。
-- `docs/2.6.0.0-PLAN.md`：任务编号与验收。
 - `docs/DEV-GLOSSARY.md`：术语。
-- `docs/PLUGIN-API.md`、`TUTORIAL-FORMAT.md`、`OPEN-INTERFACE.md`：接口设计。
+- `docs/PLUGIN-API.md`、`TUTORIAL-FORMAT.md`、`OPEN-INTERFACE.md`：接口与扩展设计稿。
 - 构建脚本与 `tools/check-core-boundaries.ps1`：能代码化的规则不靠 prompt。
 
 ---

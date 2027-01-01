@@ -19,7 +19,7 @@
 | Outline | 大纲 | 当前文档的标题层级导航 | 右侧大纲面板 | TOC |
 | Breadcrumb | 面包屑 | 展示当前位置路径 | 后续用于工作区/设置深层分区 | Path bar |
 | Status Bar | 状态栏 | 窗口底部状态信息 | 编码、行号、缩放、未保存 | Toolbar |
-| Command Palette | 命令面板 | 键盘唤出的全局命令搜索 | 计划 2.6.1：`Ctrl+K` | Menu |
+| Command Palette | 命令面板 | 键盘唤出的全局命令搜索 | 已实现：`Ctrl+Shift+P` | Menu |
 | Floating Nav | 悬浮导航 | 浮在内容上的紧凑工具条 | 编辑模式切换/保存；全屏画笔工具栏 | Toolbar |
 | Safe Triangle | 安全三角 | 触发器与浮层之间的三角命中区，斜向移动不误关 | Open 菜单、悬浮导航 | Hover intent |
 
@@ -41,15 +41,15 @@
 | Toast | 轻提示 | 非阻塞、自动消失的结果提示 | 保存成功、复制成功、导出完成 | Alert, Snackbar |
 | Snackbar | 底部提示条 | 带一个动作的底部短提示 | 本项目统一用 Toast，不单列 Snackbar | Toast |
 | Alert | 警告提示 | 页面内持久的语义提示块 | 设置页错误、文件只读说明 | Toast, Banner |
-| Banner | 横幅 | 页面顶部的全局通知 | 2.6.1 更新提示 | Alert |
+| Banner | 横幅 | 页面顶部的全局通知 | 后续更新提示预留 | Alert |
 | Modal | 模态弹窗 | 阻断当前任务，必须处理的对话框 | 未保存确认、覆盖确认 | Dialog, Popconfirm |
 | Dialog | 对话框 | 通用窗口式对话 | 与 Modal 同义时优先说 Modal | Modal |
 | Popconfirm | 气泡确认框 | 锚定在操作旁的轻量二次确认 | 删除颜色、清空记录 | Modal |
-| Drawer | 抽屉 | 从侧边滑出的临时面板 | 2.6.1：教程目录/插件详情 | Sidebar, Sheet |
+| Drawer | 抽屉 | 从侧边滑出的临时面板 | 已实现：教程列表 | Sidebar, Sheet |
 | Sheet | 底部面板 | 从底部滑出的面板 | 本项目暂不使用 | Drawer |
 | Context Menu | 右键菜单 | 右键位置弹出的命令列表 | 画笔右键、标签右键 | Flyout |
 | Empty State | 空状态 | 无数据时的说明与主操作 | 最近记录为空、搜索无结果 | Placeholder |
-| Skeleton | 骨架屏 | 加载中的占位形状 | 2.6.1：大文档预览 | Spinner |
+| Skeleton | 骨架屏 | 加载中的占位形状 | 后续：大文档预览预留 | Spinner |
 | Progress | 进度 | 确定性进度条 | 导出、ZIP 解压 | Spinner |
 | Spinner | 加载指示 | 不确定进度的旋转指示 | 短时加载 | Progress |
 | Badge | 徽标 | 数量/状态的小标记 | 标签未保存点、更新提示 | Chip |
@@ -97,7 +97,7 @@
 | Combobox | 组合框 | 可输入 + 下拉 | 路径/编码搜索（后续） |
 | Select | 下拉选择 | 固定选项 | 语言、填充方式 |
 | Search Field | 搜索框 | 过滤列表 | 设置搜索、命令面板 |
-| Tag Input | 标签输入 | 多值输入 | 2.6.1 插件标签 |
+| Tag Input | 标签输入 | 多值输入 | 后续：插件标签预留 |
 | Inline Edit | 行内编辑 | 原地编辑文本 | 标签重命名（后续） |
 
 ### 区分
@@ -137,22 +137,22 @@
 | 英文名 | 中文名 | 定义 | 本项目用法 |
 |---|---|---|---|
 | Source Mode | 源码模式 | 只显示原始文本 | 现有只读源码视图 |
-| Edit Mode | 编辑模式 | 可修改文本 | 2.6 新增 |
-| Split Mode | 分屏模式 | 左编辑 + 右预览 | 2.6 默认 |
+| Edit Mode | 编辑模式 | 可修改文本 | 已实现（原生 EDIT + 实时预览） |
+| Split Mode | 分屏模式 | 左编辑 + 右预览 | 已实现；主窗口另支持异文档分屏 |
 | Preview | 预览 | 渲染后的只读视图 | 复用 DocView |
-| WYSIWYG | 所见即所得 | 编辑时即渲染样式 | 2.6 不做 |
+| WYSIWYG | 所见即所得 | 编辑时即渲染样式 | 不做 |
 | Dirty State | 脏状态 | 有未保存修改 | 标题 `*`、状态栏 |
 | Undo Stack | 撤销栈 | 可撤销操作序列 | EDIT 自带；画笔独立 |
 | IME | 输入法 | 中文/日文等组合输入 | 不拦截 `WM_IME_*` |
 | Soft Wrap | 自动换行 | 按窗口宽度折行 | EDIT 需显式关闭水平滚动或软换行 |
-| Gutter | 行号槽 | 编辑器左侧行号区 | 2.6 不做 |
+| Gutter | 行号槽 | 编辑器左侧行号区 | 不做 |
 | Line Numbers | 行号 | 显示行号 | 状态栏显示当前行 |
 | Minimap | 缩略图 | 代码缩略导航 | 不做 |
 | Outline | 大纲 | 文档标题树 | 现有 |
 | Syntax Highlighting | 语法高亮 | 代码着色 | 现有只读渲染 |
-| Live Preview | 实时预览 | 输入后自动刷新 | 防抖 180–250ms |
+| Live Preview | 实时预览 | 输入后自动刷新 | 防抖 220ms |
 | Autosave | 自动保存 | 自动写盘 | 不做，只显式保存 |
-| Atomic Save | 原子保存 | 临时文件 + 替换 | 2.6 必须 |
+| Atomic Save | 原子保存 | 唯一临时文件 + 刷盘 + 替换 | 所有保存/草稿/配置统一原子写 |
 | Encoding | 编码 | 字节到字符的映射 | UTF/GBK 等 |
 | BOM | 字节顺序标记 | UTF 文件头标记 | 保存时保持 |
 | EOL | 换行符 | CRLF/LF/CR | 保存时保持 |
@@ -173,15 +173,15 @@
 | Module | 模块 | 职责单一的代码单元 | `edit_session`、`text_codec` |
 | Boundary | 边界 | 层之间允许的依赖规则 | Core 不得含 Win32 |
 | Adapter | 适配器 | 把平台能力注入 Core | 传统代码页回调 |
-| Registry | 注册表 | 按 ID 注册命令/分区/教程 | `command_registry` |
+| Registry | 注册表 | 按 ID 注册命令/分区/教程 | `src/ui/commands.*` 命令注册表 |
 | Command | 命令 | 可被快捷键/菜单/API 调用的动作 | `CMD_*` |
-| Capability | 能力 | 功能开关/权限声明 | 插件可用 API 白名单 |
+| Capability | 能力 | 功能开关/权限声明 | 插件可用 API 白名单（规划） |
 | Manifest | 清单 | 扩展包的元数据 | `manifest.json` |
-| ABI | 二进制接口 | DLL 导出契约 | 2.7 才讨论 |
-| IPC | 进程间通信 | 命名管道/消息 | 2.6.1 |
-| Sandbox | 沙箱 | 限制脚本/插件权限 | Lua 阶段必须 |
-| Feature Flag | 功能开关 | 未完成功能的隐藏开关 | 教程/插件预览 |
-| Migration | 迁移 | 配置/格式升级 | `config.json` 版本 |
+| ABI | 二进制接口 | DLL 导出契约 | 尚未涉及，原生 DLL 阶段再讨论 |
+| IPC | 进程间通信 | 命名管道/消息 | 设计稿，尚未实现 |
+| Sandbox | 沙箱 | 限制脚本/插件权限 | 后续 Lua 阶段才需要 |
+| Feature Flag | 功能开关 | 未完成功能的隐藏开关 | 预留，当前未使用 |
+| Migration | 迁移 | 配置/格式升级 | 兼容读取旧配置，损坏配置备份后重建 |
 | Portability | 可移植性 | Core 不依赖平台 | 边界脚本检查 |
 
 ### 区分

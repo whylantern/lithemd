@@ -14,7 +14,7 @@
 
 #include "core/text_types.h"
 
-inline constexpr wchar_t kAppVersion[] = L"2.6.0.0";
+inline constexpr wchar_t kAppVersion[] = L"2.7.0.0";
 
 // ------------------------------------------------------------------ strings
 std::wstring WideFromUtf8(const std::string& s);

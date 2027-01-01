@@ -1,19 +1,19 @@
 # LitheMD 开放接口（设计稿）
 
-> 状态：2.6.0.0 只设计，不实现。目标版本 2.6.1。
+> 状态：设计稿，尚未实现。当前版本未注册 URI 协议，也未启用命令行 JSON 或命名管道 IPC。
 > 原则：本地、离线、显式授权、只读优先、不执行任意命令。
 
 ---
 
 ## 1. URI 协议
 
-注册 `lithemd://`：
+规划注册 `lithemd://`：
 
 ```text
 lithemd://open?path=C%3A%5Cdocs%5Ca.md
 lithemd://open?path=...&line=42
 lithemd://settings?section=appearance
-lithemd://command?id=theme.toggle
+lithemd://command?id=theme
 ```
 
 规则：
@@ -30,7 +30,7 @@ lithemd://command?id=theme.toggle
 
 现有：`lithemd.exe <file>`、`--settings`。
 
-2.6.1 增加：
+后续规划：
 
 ```text
 lithemd.exe --open <path>
@@ -50,7 +50,7 @@ lithemd.exe --json tabs
 
 ## 3. 命名管道 JSON-RPC
 
-管道名：
+规划管道名：
 
 ```text
 \\.\pipe\lithemd-<user-sid-hash>
@@ -65,7 +65,7 @@ lithemd.exe --json tabs
 响应：
 
 ```json
-{ "id": 1, "ok": true, "result": { "version": "2.6.1.0", "document": "C:\\docs\\a.md" } }
+{ "id": 1, "ok": true, "result": { "version": "<当前版本>", "document": "C:\\docs\\a.md" } }
 ```
 
 方法（只读）：
@@ -75,7 +75,7 @@ lithemd.exe --json tabs
 | `status.get` | 版本、当前文档、编辑状态、主题 |
 | `tabs.list` | 标签列表（路径、标题、dirty） |
 | `settings.get` | 主题、语言、阅读宽度等摘要 |
-| `commands.list` | 命令 ID、标题、快捷键 |
+| `commands.list` | 命令 key、标题、快捷键（来自当前命令注册表） |
 
 方法（有限写）：
 
@@ -97,28 +97,28 @@ lithemd.exe --json tabs
 
 ## 4. 命令注册表
 
-稳定命令 ID：
+当前已实现统一命令注册表（`src/ui/commands.*`）：菜单、快捷键设置和命令面板共用同一份命令元数据。命令 key 示例如下，完整列表以 `src/ui/commands.cpp` 为准：
 
 ```text
-file.open
-file.close
-view.theme.toggle
-view.zoom.in
-view.zoom.out
-edit.toggle
-edit.save
-settings.open
+open
+settings
+theme
+zoomin
+zoomout
+edit
+save
+commandpalette
 ```
 
-- UI、快捷键、URI、IPC 共用同一注册表。
-- 命令有：id、标题、默认快捷键、启用条件、只读/写标记。
-- 2.6.0.0 先把现有 `CMD_*` 包装成注册表（内部），不暴露 IPC。
+- 后续 URI、IPC 接入时与现有注册表共用同一份稳定 key。
+- 命令有：key、内部 CMD ID、标题、默认快捷键、启用条件、目标视图。
+- 开放接口（URI/命令行 JSON/命名管道）尚未接入。
 
 ---
 
 ## 5. 安全模型
 
-- 默认关闭 IPC；用户在设置中启用。
+- 默认关闭 IPC；用户明确启用后才开启。
 - 只允许本机当前用户。
 - 路径校验、文件类型校验、大小限制与主程序一致。
 - 不执行 shell、不加载 DLL、不访问网络。
@@ -126,10 +126,10 @@ settings.open
 
 ---
 
-## 6. 实现顺序
+## 6. 后续实现顺序
 
-1. `command_registry` 内部化（2.6.0.0 预留）。
-2. URI 注册 + 单实例转发（2.6.1）。
-3. 命名管道只读方法（2.6.1）。
-4. 白名单写方法（2.6.1）。
-5. 文档与示例（2.6.1）。
+1. 复用现有 `src/ui/commands.*` 命令注册表，补充只读/写标记与白名单元数据。
+2. URI 注册 + 单实例转发。
+3. 命名管道只读方法。
+4. 白名单写方法。
+5. 文档与示例。
